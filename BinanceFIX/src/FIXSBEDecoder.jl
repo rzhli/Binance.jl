@@ -656,7 +656,11 @@ end
 
 """MarketDataIncrementalDepth (templateId=207)
 
-Update Speed: 20ms from 2026-08-04 ~07:00 UTC (25ms before rollout)
+Update Speed: 20ms until Binance switches to 10ms on 2026-12-15 ~07:00 UTC.
+
+FIX SBE omits `MDUpdateAction`: `size === nothing` indicates `DELETE`;
+otherwise the action is `CHANGE` if the price exists on that side of the
+local book, or `NEW` if it does not.
 """
 struct SBEMarketDataIncrementalDepth
     seq_num::UInt32

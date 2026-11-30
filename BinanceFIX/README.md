@@ -12,6 +12,12 @@ BinanceFIX.jl provides complete FIX protocol support for Binance Spot trading:
 
 ## Recent Updates
 
+### v0.7.1 - FIX SBE incremental depth rollout (2026-11-30)
+
+Documents the [FIX SBE incremental depth](#fix-sbe-incremental-depth) switch
+from 20ms to 10ms on 2026-12-15 at approximately 07:00 UTC, along with the
+shared connection limits and FIX SBE error codes. No client behavior changes.
+
 ### v0.7.0 - Changelog Sync 2026-11-11 (2026-11-18)
 
 - **`QuoteNotionalLimit (25057)`** — `new_order_single` and
@@ -339,6 +345,30 @@ market_data_request_sbe(session, ["BTCUSDT", "ETHUSDT"];
 # Get instrument list
 instrument_list_request_sbe(session)
 ```
+
+### FIX SBE Incremental Depth
+
+Binance plans to change the `MarketDataIncrementalDepth` cadence from 20ms to
+10ms on 2026-12-15 at approximately 07:00 UTC. The message remains template
+`207`, with no subscription or decoding changes. Text FIX depth is unaffected.
+
+FIX SBE omits `MDUpdateAction`. For each decoded entry, derive the action from
+its `size` and the matching side of your local order book:
+
+- `size === nothing` (wire `MDEntrySize` is `NullVal`): `DELETE` the price level.
+- With a size: `CHANGE` an existing price level, or `NEW` if it is absent.
+
+### FIX SBE Connection Limits And Errors
+
+Text FIX and FIX SBE share connection limits. A FIX SBE `Reject` can report
+these request errors in `SBEReject.error_code`:
+
+| Code | FIX SBE meaning |
+|------|-----------------|
+| `-1152` | Could not decode the SBE `messageHeader` |
+| `-1153` | Invalid SBE schema ID or version |
+| `-1177` | Invalid `encodingType` in the SOFH |
+| `-1221` | Invalid or missing SBE request field |
 
 ### SBE Order Lists
 

@@ -63,7 +63,9 @@ Create a new order book manager.
 - `rest_client::RESTClient` - REST API client for snapshots
 - `stream_client::MarketDataStreamClient` - WebSocket client for updates
 - `max_depth::Int=5000` - Maximum depth to maintain (1-7500)
-- `update_speed::String="100ms"` - Update frequency ("100ms" or "1000ms")
+- `update_speed::String="100ms"` - JSON diff-depth update frequency (`"100ms"`
+  or `"1000ms"`). For SBE, Binance controls the
+  [stream cadence](SBE.md#supported-streams).
 - `on_update::Function=nothing` - Callback for each update
 
 **Example:**
@@ -436,7 +438,7 @@ orderbook = OrderBookManager("BTCUSDT", rest_client, stream_client;
 1. **Minimize callback complexity** - Keep `on_update` fast
 2. **Batch operations** - Don't query on every update
 3. **Use snapshots** for analysis - Avoid repeated queries
-4. **Choose appropriate update_speed** - "1000ms" for less frequent strategies
+4. **Choose an appropriate JSON `update_speed`** - Use `"1000ms"` for fewer updates
 
 ## Reference
 

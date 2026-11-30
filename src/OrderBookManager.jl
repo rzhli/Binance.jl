@@ -105,7 +105,7 @@ Manages a local order book with automatic synchronization from Binance.
 - `stream_id::Ref{Union{String,Nothing}}`: WebSocket stream ID
 - `on_update::F`: Optional callback on updates (parameterized for type stability)
 - `max_depth::Int`: Maximum depth for REST snapshot (default: 5000)
-- `update_speed::String`: Update speed "100ms" or "1000ms" (default: "100ms")
+- `update_speed::String`: JSON diff-depth update speed "100ms" or "1000ms" (default: "100ms")
 """
 mutable struct OrderBookManager{R,W,F}
     symbol::String
@@ -166,7 +166,7 @@ Create a new OrderBookManager.
 # Keyword Arguments
 - `max_depth::Int=5000`: Maximum depth for snapshot (1-7500).
   Ignored when `use_snapshot_stream=true` (forced to 20).
-- `update_speed::String="100ms"`: Update frequency ("100ms" or "1000ms")
+- `update_speed::String="100ms"`: JSON diff-depth cadence ("100ms" or "1000ms"); Binance controls SBE cadence
 - `on_update::Union{Function,Nothing}=nothing`: Callback function called on each update
 - `use_snapshot_stream::Bool=false`: SBE only. When true, subscribe to
   `<symbol>@depth20` push stream (top-20 snapshot every 50ms). Replaces local
@@ -293,8 +293,7 @@ function start!(manager::OrderBookManager)
         )
         println("[OrderBookManager] Started for $(manager.symbol) (JSON stream: $stream_id, speed: $(manager.update_speed))")
     elseif manager.ws_client isa SBEStreamClient
-        # Binance controls the SBE diff-depth cadence (20ms from
-        # 2026-08-04 ~07:00 UTC), so the JSON-only update_speed setting is ignored.
+        # Binance controls the SBE cadence, so the JSON-only update_speed is ignored.
         stream_id = sbe_subscribe_depth(
             manager.ws_client,
             manager.symbol,

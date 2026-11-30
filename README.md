@@ -24,6 +24,14 @@ Binance.jl provides complete access to Binance's trading infrastructure:
 
 ## Recent Updates
 
+### v0.19.2 - Binance SBE incremental depth rollout (2026-11-30)
+
+This documentation update includes BinanceFIX 0.7.1. Binance plans to switch
+[SBE WebSocket `@depth`](docs/SBE.md#supported-streams)
+and [FIX SBE incremental depth](BinanceFIX/README.md#fix-sbe-incremental-depth)
+from 20ms to 10ms on 2026-12-15 at approximately 07:00 UTC. No client
+configuration changes are needed. SBE `@depth20` snapshots remain at 50ms.
+
 ### v0.19.1 - Binance API changelog 2026-11-24 (2026-11-24)
 
 - **Expanded order-book depth** — REST and WebSocket API depth requests accept

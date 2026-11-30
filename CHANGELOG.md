@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-11-30
+
+Documentation-only release covering the SBE cadence rollout. Includes BinanceFIX 0.7.1.
+
+### Changed
+- **SBE incremental depth cadence** — The [Binance Spot notice of 2026-11-30](https://github.com/binance/binance-spot-api-docs/blob/master/CHANGELOG.md#2026-11-30)
+  schedules a change from 20ms to 10ms on 2026-12-15 at approximately 07:00 UTC
+  for SBE WebSocket `<symbol>@depth` (`DepthDiffStreamEvent`) and FIX SBE
+  `MarketDataIncrementalDepth` (template `207`). No subscription or decoder
+  changes are needed. SBE `@depth20` snapshots remain at 50ms, and text FIX
+  depth updates are unaffected.
+
 ## [0.19.1] - 2026-11-24
 
 Updated Spot order-book depth support to match Binance's 2026-11-24 API

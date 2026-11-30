@@ -8,7 +8,7 @@ which offer more efficient data transmission compared to JSON streams.
 - Binary encoding for reduced bandwidth and latency
 - Real-time trade data
 - Best bid/ask updates with auto-culling
-- Incremental order book updates (20ms from 2026-08-04 ~07:00 UTC; 25ms before)
+- Incremental order book updates (20ms until the 10ms rollout on 2026-12-15 ~07:00 UTC)
 - Partial book depth snapshots
 
 # Official Documentation
@@ -596,7 +596,7 @@ Subscribe to incremental order book updates (diff depth).
 
 SBE Message: DepthDiffStreamEvent
 Stream: <symbol>@depth
-Update Speed: 20ms from 2026-08-04 ~07:00 UTC (25ms before rollout)
+Update Speed: 20ms until Binance switches to 10ms on 2026-12-15 ~07:00 UTC.
 
 Use this to maintain a local order book with incremental updates.
 """
