@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.3] - 2026-12-05
+
+### Added
+- **Confirm Convert fills before reporting them.** `convert_wait_order_status`
+  polls an existing order without retrying submission; `PROCESS` and
+  `ACCEPT_SUCCESS` remain pending. `convert_fill_price` uses the actual debited
+  and credited amounts only for `SUCCESS` and returns no price for pending or
+  failed orders. The README includes a read-only notification example.
+
 ## [0.19.2] - 2026-11-30
 
 Documentation-only release covering the SBE cadence rollout. Includes BinanceFIX 0.7.1.

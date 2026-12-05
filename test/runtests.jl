@@ -635,6 +635,54 @@ end
         @test order.expiredTimestamp == DateTime(2024, 1, 2)
     end
 
+    @testset "Convert fill prices and status polling" begin
+        convert_api = Binance.Convert
+        buy, sell = Binance.Types.BUY, Binance.Types.SELL
+        raw = """{"orderId":933256278426274426,"orderStatus":"SUCCESS",
+                  "fromAsset":"USDT","fromAmount":"1.05","toAsset":"BTC",
+                  "toAmount":"0.00002","ratio":"1","inverseRatio":"1",
+                  "createTime":1704067200000}"""
+        filled = Binance.Types.to_struct(convert_api.ConvertOrderStatus, JSON.parse(raw))
+        @test filled.orderId == 933256278426274426
+        @test convert_fill_price(filled, buy) ≈ 52500.0
+
+        order(status, from, to; from_asset="USDT", to_asset="BTC") =
+            convert_api.ConvertOrderStatus(filled.orderId, status, from_asset, from, to_asset,
+                to, "1", "1", filled.createTime)
+        sold = order("SUCCESS", "0.00005", "4.16"; from_asset="BTC", to_asset="USDT")
+        @test convert_fill_price(sold, sell) ≈ 83200.0
+
+        process = order("PROCESS", "1.05", "0.00002")
+        accepted = order("ACCEPT_SUCCESS", "1.05", "0.00002")
+        failed = order("FAIL", "1.05", "0.00002")
+        for pending_or_failed in (process, accepted, failed)
+            @test isnothing(convert_fill_price(pending_or_failed, buy))
+        end
+        for invalid in ("", "0", "-1", "NaN", "Inf")
+            @test isnothing(convert_fill_price(order("SUCCESS", invalid, "1"), buy))
+            @test isnothing(convert_fill_price(order("SUCCESS", "1", invalid), sell))
+        end
+        @test isnothing(convert_fill_price(order("SUCCESS", "1e300", "1e-200"), buy))
+
+        for terminal in (filled, failed)
+            replies = [process, accepted, terminal]
+            result = convert_api._wait_for_convert_order_status(() -> popfirst!(replies);
+                timeout=5, poll_interval=0.01)
+            @test result === terminal
+            @test isempty(replies)
+        end
+        replies = [process, filled]
+        @test convert_api._wait_for_convert_order_status(() -> popfirst!(replies);
+            timeout=0, poll_interval=1) === process
+        @test replies == [filled]
+        @test_throws ArgumentError convert_api._wait_for_convert_order_status(() -> filled;
+            timeout=Inf, poll_interval=1)
+        @test_throws ArgumentError convert_api._wait_for_convert_order_status(() -> filled;
+            timeout=1, poll_interval=0)
+        @test_throws ErrorException convert_api._wait_for_convert_order_status(() -> error("read failed");
+            timeout=1, poll_interval=1)
+    end
+
     @testset "Untyped responses support the accessors call sites use" begin
         # `make_request` and the WebSocket reader hand decoded-but-untyped payloads
         # to callers and to internal branches. 30 REST call sites return one

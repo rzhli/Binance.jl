@@ -45,10 +45,11 @@ module Convert
 
 using JSON, Dates
 using ..RESTAPI
-using ..Types: DecimalInput, to_decimal_string, to_struct, @binance_struct
+using ..Types: DecimalInput, OrderSide, BUY, to_decimal_string, to_struct, @binance_struct
 
 export convert_exchange_info, convert_asset_info, convert_get_quote, convert_accept_quote,
-    convert_order_status, convert_trade_flow, convert_limit_place_order,
+    convert_order_status, convert_wait_order_status, convert_fill_price,
+    convert_trade_flow, convert_limit_place_order,
     convert_limit_cancel_order, convert_limit_query_open_orders,
     ConvertPair, ConvertAssetInfo, ConvertQuote, ConvertAcceptQuote, ConvertOrderStatus,
     ConvertTradeFlow, ConvertTradeFlowResponse, ConvertLimitOrder, ConvertLimitPlaceOrderResponse,
@@ -225,6 +226,27 @@ function Base.show(io::IO, s::ConvertOrderStatus)
     println(io, "  ", s.fromAsset, " ", s.fromAmount, " → ", s.toAsset, " ", s.toAmount)
     println(io, "  Ratio: ", s.ratio)
     print(io, "  Created: ", s.createTime)
+end
+
+"""
+    convert_fill_price(order::ConvertOrderStatus, side::OrderSide)
+
+Return the effective fill price in quote units per base unit, using the amounts
+debited and credited by Binance. For `BUY`, divide `fromAmount` by `toAmount`;
+for `SELL`, divide `toAmount` by `fromAmount`. The quoted ratio is not used.
+
+Return `nothing` unless the order status is `SUCCESS` and both amounts and the
+resulting `Float64` price are finite and positive. Use the original amount
+strings for exact debited and credited values.
+"""
+function convert_fill_price(order::ConvertOrderStatus, side::OrderSide)
+    order.orderStatus == "SUCCESS" || return nothing
+    from_amount = tryparse(Float64, order.fromAmount)
+    to_amount = tryparse(Float64, order.toAmount)
+    (isnothing(from_amount) || isnothing(to_amount)) && return nothing
+    (isfinite(from_amount) && isfinite(to_amount) && from_amount > 0 && to_amount > 0) || return nothing
+    price = side == BUY ? from_amount / to_amount : to_amount / from_amount
+    return isfinite(price) && price > 0 ? price : nothing
 end
 
 """
@@ -511,7 +533,7 @@ Weight: 500 (UID)
 
 # Order Status Values
 - `PROCESS`: Order is being processed
-- `ACCEPT_SUCCESS`: Quote accepted successfully
+- `ACCEPT_SUCCESS`: Quote accepted; conversion not yet confirmed
 - `SUCCESS`: Conversion completed
 - `FAIL`: Conversion failed
 
@@ -528,6 +550,8 @@ println("Status: ", result.orderStatus)
 
 # Note
 The quote must be accepted before it expires (check `validTimestamp` in the quote).
+Use [`convert_wait_order_status`](@ref) and [`convert_fill_price`](@ref) to
+report a confirmed fill rather than using the quote amounts.
 """
 function convert_accept_quote(client::RESTClient, quote_id::String)
     params = Dict{String,Any}("quoteId" => quote_id)
@@ -576,6 +600,42 @@ function convert_order_status(client::RESTClient; order_id::String="", quote_id:
 
     response = make_request(client, "GET", "/sapi/v1/convert/orderStatus"; params=params, signed=true)
     return to_struct(ConvertOrderStatus, response)
+end
+
+"""
+    convert_wait_order_status(client::RESTClient; order_id="", quote_id="",
+                              timeout=10.0, poll_interval=1.0)
+
+Query an existing Convert order until its status is `SUCCESS` or `FAIL`, or
+return the latest [`ConvertOrderStatus`](@ref) if the polling budget expires.
+Provide exactly one of `order_id` or `quote_id`. `PROCESS` and `ACCEPT_SUCCESS`
+are not fills, and reaching the polling deadline does not mean failure.
+
+The first query runs immediately, even with `timeout=0`. Both time values are
+in seconds; the polling deadline does not interrupt an in-flight REST request.
+Read errors propagate, and only the read endpoint (weight 100 UID) is called;
+this helper never accepts or resubmits a quote.
+"""
+function convert_wait_order_status(client::RESTClient; order_id::String="", quote_id::String="",
+    timeout::Real=10.0, poll_interval::Real=1.0)
+    return _wait_for_convert_order_status(() -> convert_order_status(client; order_id, quote_id);
+        timeout, poll_interval)
+end
+
+function _wait_for_convert_order_status(query_status; timeout::Real, poll_interval::Real)
+    isfinite(timeout) && timeout >= 0 || throw(ArgumentError("timeout must be finite and >= 0"))
+    isfinite(poll_interval) && poll_interval > 0 ||
+        throw(ArgumentError("poll_interval must be finite and > 0"))
+
+    started_at = time_ns()
+    details = query_status()
+    while details.orderStatus ∉ ("SUCCESS", "FAIL")
+        (time_ns() - started_at) / 1e9 + poll_interval >= timeout && break
+        sleep(poll_interval)
+        (time_ns() - started_at) / 1e9 >= timeout && break
+        details = query_status()
+    end
+    return details
 end
 
 """

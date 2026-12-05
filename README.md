@@ -24,6 +24,13 @@ Binance.jl provides complete access to Binance's trading infrastructure:
 
 ## Recent Updates
 
+### v0.19.3 - Confirmed Convert fill prices (2026-12-05)
+
+Use `convert_wait_order_status` to distinguish pending, completed, and failed
+conversions, and `convert_fill_price` to calculate the effective price from
+the completed order's debited and credited amounts. See
+[Convert fill notifications](#convert-fill-notifications).
+
 ### v0.19.2 - Binance SBE incremental depth rollout (2026-11-30)
 
 This documentation update includes BinanceFIX 0.7.1. Binance plans to switch
@@ -472,6 +479,42 @@ connect_sbe!(sbe_client)
 sbe_subscribe_trade(sbe_client, "BTCUSDT", event -> println(event))
 sbe_close_all(sbe_client)
 ```
+
+### Convert fill notifications
+
+`convert_accept_quote` submits a conversion. `PROCESS` and `ACCEPT_SUCCESS`
+mean it is not yet confirmed; the quote is not a fill and is not a spot market
+price. Check the order details using the returned `orderId` (a string).
+
+```julia
+using Binance
+using Binance.Types: BUY, SELL
+
+function report_convert_order(client, order_id, side)
+    order = convert_wait_order_status(client; order_id, timeout=10.0, poll_interval=1.0)
+    status = order.orderStatus
+    if status == "SUCCESS"
+        price = convert_fill_price(order, side)
+        if isnothing(price)
+            @warn "Convert completed; fill price unavailable" order_id status ntfy=true
+        else
+            price_unit = side == BUY ? "$(order.fromAsset)/$(order.toAsset)" :
+                                       "$(order.toAsset)/$(order.fromAsset)"
+            @info "Convert filled" order_id status price price_unit ntfy=true
+        end
+    elseif status == "FAIL"
+        @warn "Convert failed" order_id status ntfy=true
+    else
+        @info "Convert pending" order_id status ntfy=true
+    end
+end
+```
+
+Use `BUY` for quote-to-base and `SELL` for base-to-quote. Both report the
+price as quote currency per unit of base currency (e.g. USDT/BTC). A pending
+result or a lookup error is not evidence of failure: recheck the same order,
+do not submit the quote again. With the ntfy logger installed, the marked log
+records are forwarded as notifications. The example above does not place trades.
 
 ## Examples
 

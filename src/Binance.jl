@@ -167,7 +167,8 @@ export get_account_status, get_api_trading_status, get_withdraw_history
 
 # Export Convert functions
 export convert_exchange_info, convert_asset_info, convert_get_quote, convert_accept_quote
-export convert_order_status, convert_trade_flow, convert_limit_place_order
+export convert_order_status, convert_wait_order_status, convert_fill_price
+export convert_trade_flow, convert_limit_place_order
 export convert_limit_cancel_order, convert_limit_query_open_orders
 
 # Export Signature functions
