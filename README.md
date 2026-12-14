@@ -24,6 +24,17 @@ Binance.jl provides complete access to Binance's trading infrastructure:
 
 ## Recent Updates
 
+### v0.20.1 - Per-lot LIFO MWRR and holding summary polish (2026-12-14)
+
+Extended `Binance.Holding` to calculate per-lot and cumulative-tranche MWRR in
+addition to whole-position MWRR:
+- Added `OpenLot`, `open_lots` (LIFO sell matching), and `lot_mwrr` (individual
+  open-lot and cumulative-tranche MWRR ordered by `lot_order = "price" | "date"`).
+- Updated `check_mwrr` and `format_holding_mwrr` to report per-lot and
+  whole-position MWRR together, trigger alerts when individual lots or tranches
+  meet thresholds even if older lots drag down the whole position, and remove
+  the redundant current price from the holding summary line.
+
 ### v0.20.0 - Holding MWRR tracking and threshold alerts (2026-12-14)
 
 Added the `Holding` module (`src/Holding.jl`) for tracking spot/convert

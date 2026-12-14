@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-14
+
+### Added
+- **LIFO open-lot tracking (`OpenLot`, `open_lots`).** Replays buys,
+  transfer-ins, and sells chronologically with LIFO matching so closed
+  round-trips are isolated and partial sells proportionally scale remaining
+  cost and buy fees.
+- **Per-lot and cumulative tranche MWRR (`lot_mwrr`).** Evaluates individual
+  open lots and cumulative tranches ordered by lowest unit cost (`:price`) or
+  newest timestamp (`:date`), with the same `min_return` and holding-day gating
+  as whole-position checks.
+- **`lot_order` configuration option.** Added `lot_order` (`"price"` or
+  `"date"`) to `MWRRThresholds`, `load_mwrr_config`, and `config_example.toml`.
+
+### Changed
+- **Per-lot + whole-holding `check_mwrr` & `format_holding_mwrr`.** `check_mwrr`
+  now evaluates per-lot / cumulative-tranche MWRR alongside whole-position
+  summary MWRR (exposing `lot_triggered`, `lot_lines`, and `lot_result` on
+  `MWRRCheckResult`), computes `whole_holding_effective_days` from active LIFO
+  `open_lots`, and uses bracketed Brent daily XIRR solving with exact
+  compounding for `:month` and `:year`.
+- **Removed redundant current price from holding MWRR summary.** Dropped
+  `现价 ...` from the holding MWRR summary line since the real-time price is
+  already shown in the monitor header.
+
 ## [0.20.0] - 2026-12-14
 
 ### Added

@@ -2,7 +2,7 @@ module Holding
 
 using Dates
 using Printf
-using Roots: find_zero, Order1
+using Roots: find_zero, Order1, Brent
 using TOML
 using ..Types: Trade
 using ..RESTAPI: RESTClient
@@ -11,6 +11,7 @@ using ..Convert: ConvertTradeFlow, convert_trade_flow
 
 export HoldingTrade,
     AssetHolding,
+    OpenLot,
     MWRRThresholds,
     MWRRCheckResult,
     buy!,
@@ -24,9 +25,11 @@ export HoldingTrade,
     current_value,
     profit,
     position_profit_rate,
+    open_lots,
     whole_holding_effective_days,
     cashflows,
     mwrr,
+    lot_mwrr,
     check_mwrr,
     update_holding_from_trades!,
     update_holding_from_convert!,
@@ -125,6 +128,7 @@ MWRR 提醒阈值配置（默认口径参考 Monitor）。
 - `day_min_days`: 触发日化提醒的最小有效持有天数（默认 1.0）
 - `month_min_days`: 触发月化提醒的最小有效持有天数（默认 30）
 - `year_min_days`: 触发年化提醒的最小有效持有天数（默认 365）
+- `lot_order`: 分批累计子仓排序口径（`:price` 按成本从低到高，`:date` 按时间从新到旧，默认 `:price`）
 """
 struct MWRRThresholds
     th_day::Float64
@@ -134,6 +138,7 @@ struct MWRRThresholds
     day_min_days::Float64
     month_min_days::Int
     year_min_days::Int
+    lot_order::Symbol
 end
 
 function MWRRThresholds(;
@@ -144,7 +149,10 @@ function MWRRThresholds(;
     day_min_days::Real = 1.0,
     month_min_days::Int = 30,
     year_min_days::Int = 365,
+    lot_order::Symbol = :price,
 )
+    lot_order in (:price, :date) ||
+        throw(ArgumentError("lot_order 仅支持 :price 或 :date，收到: $lot_order"))
     return MWRRThresholds(
         Float64(th_day),
         Float64(th_month),
@@ -153,11 +161,12 @@ function MWRRThresholds(;
         Float64(day_min_days),
         month_min_days,
         year_min_days,
+        lot_order,
     )
 end
 
 """
-`check_mwrr` 的检查结果。
+`check_mwrr` 的检查结果（包含整仓汇总 MWRR 与 LIFO 分批/累计子仓 MWRR）。
 """
 struct MWRRCheckResult
     symbol::String
@@ -172,6 +181,9 @@ struct MWRRCheckResult
     r_month::Float64
     r_year::Float64
     summary::String
+    lot_triggered::Bool
+    lot_lines::Vector{String}
+    lot_result::Any
 end
 
 # ==================== 持仓记录操作 ====================
@@ -347,33 +359,159 @@ function position_profit_rate(h::AssetHolding, total_profit::Real)::Float64
     return Float64(total_profit) / rem_cost
 end
 
+# ==================== 分批（LIFO）未平仓批次 ====================
+
 """
-整仓资金加权有效持有天数（按买入与转入金额加权）。
-若无有效买入记录返回 `0.0`。
+当前仍未平仓的单笔建仓批次（经 LIFO 卖出核销，口径参考 Monitor）。
+"""
+struct OpenLot
+    timestamp::DateTime
+    price::Float64        # 单位买入价（不含买费）
+    quantity::Float64     # 当前剩余数量
+    cost::Float64         # 对应剩余数量的总买入成本（含分摊买费）
+    buy_fee::Float64      # 分摊到当前剩余数量的买入手续费
+    source::Symbol        # :manual / :spot / :convert
+end
+
+mutable struct _MutableOpenLot
+    timestamp::DateTime
+    price::Float64
+    quantity::Float64
+    cost::Float64
+    buy_fee::Float64
+    source::Symbol
+end
+
+"""
+    open_lots(h::AssetHolding; valuation_time=now(UTC)) -> Vector{OpenLot}
+
+按时间顺序回放 `h` 的交易，使用 **LIFO（后进先出）** 核销卖出，
+还原截至 `valuation_time` 仍在手的未平仓建仓批次（栈底在前、最新在后）。
+
+同时间戳事件顺序：
+1. 建仓（买入 / 转入）——按录入顺序压入 LIFO 栈
+2. 减仓（卖出）——从栈顶按 LIFO 核销；部分核销时等比缩放成本与买费
+"""
+function open_lots(
+    h::AssetHolding;
+    valuation_time::DateTime = now(UTC),
+)::Vector{OpenLot}
+    events = Tuple{DateTime,Int,Int,Symbol,Int}[]
+    seq = 0
+
+    for i in eachindex(h.buys)
+        ev = h.buys[i]
+        ev.timestamp <= valuation_time || continue
+        seq += 1
+        push!(events, (ev.timestamp, 1, seq, :buy, i))
+    end
+    for i in eachindex(h.transfer_ins)
+        ev = h.transfer_ins[i]
+        ev.timestamp <= valuation_time || continue
+        seq += 1
+        push!(events, (ev.timestamp, 1, seq, :transfer_in, i))
+    end
+    for i in eachindex(h.sells)
+        ev = h.sells[i]
+        ev.timestamp <= valuation_time || continue
+        seq += 1
+        push!(events, (ev.timestamp, 2, seq, :sell, i))
+    end
+
+    sort!(events, by = x -> (x[1], x[2], x[3]))
+
+    stack = _MutableOpenLot[]
+    for (_, _, _, kind, idx) in events
+        if kind === :buy
+            b = h.buys[idx]
+            b.quantity > _QTY_EPS || continue
+            push!(
+                stack,
+                _MutableOpenLot(
+                    b.timestamp,
+                    b.price,
+                    b.quantity,
+                    b.price * b.quantity + b.fee,
+                    b.fee,
+                    b.source,
+                ),
+            )
+        elseif kind === :transfer_in
+            t = h.transfer_ins[idx]
+            t.quantity > _QTY_EPS || continue
+            push!(
+                stack,
+                _MutableOpenLot(
+                    t.timestamp,
+                    t.price,
+                    t.quantity,
+                    t.price * t.quantity,
+                    0.0,
+                    t.source,
+                ),
+            )
+        elseif kind === :sell
+            rem = h.sells[idx].quantity
+            while rem > _QTY_EPS && !isempty(stack)
+                top = stack[end]
+                if rem >= top.quantity - _QTY_EPS
+                    rem -= top.quantity
+                    pop!(stack)
+                else
+                    remain_qty = top.quantity - rem
+                    remain_ratio = remain_qty / top.quantity
+                    top.quantity = remain_qty
+                    top.cost *= remain_ratio
+                    top.buy_fee *= remain_ratio
+                    rem = 0.0
+                end
+            end
+        end
+    end
+
+    out = Vector{OpenLot}(undef, length(stack))
+    @inbounds for i in eachindex(stack)
+        l = stack[i]
+        out[i] = OpenLot(l.timestamp, l.price, l.quantity, l.cost, l.buy_fee, l.source)
+    end
+    return out
+end
+
+"""
+计算当前未平仓仓位的资金加权平均持有天数（基于 LIFO `open_lots`，口径参考 Monitor）。
+若无正成本未平仓批次，回退到按数量加权或最早买入日至 `valuation_time` 的天数；仍无记录返回 `0.0`。
 """
 function whole_holding_effective_days(
     h::AssetHolding;
     valuation_time::DateTime = now(UTC),
 )::Float64
-    weighted_days = 0.0
-    total_weight = 0.0
-    @inbounds for b in h.buys
-        w = b.price * b.quantity + b.fee
-        if w > 0.0
-            days = max(0.0, Dates.value(Millisecond(valuation_time - b.timestamp)) / MS_PER_DAY)
-            weighted_days += w * days
-            total_weight += w
+    lots = open_lots(h; valuation_time = valuation_time)
+    weighted_num = 0.0
+    weighted_den = 0.0
+    @inbounds for lot in lots
+        days = max(0.0, Dates.value(Millisecond(valuation_time - lot.timestamp)) / MS_PER_DAY)
+        if lot.cost > 0.0
+            weighted_num += lot.cost * days
+            weighted_den += lot.cost
         end
     end
-    @inbounds for t in h.transfer_ins
-        w = t.price * t.quantity
-        if w > 0.0
-            days = max(0.0, Dates.value(Millisecond(valuation_time - t.timestamp)) / MS_PER_DAY)
-            weighted_days += w * days
-            total_weight += w
+    if weighted_den > 0.0
+        return weighted_num / weighted_den
+    end
+    if !isempty(lots)
+        tot_qty = sum(l.quantity for l in lots; init = 0.0)
+        if tot_qty > 0.0
+            return sum(
+                l.quantity * max(0.0, Dates.value(Millisecond(valuation_time - l.timestamp)) / MS_PER_DAY)
+                for l in lots
+            ) / tot_qty
         end
     end
-    return total_weight > 0.0 ? weighted_days / total_weight : 0.0
+    if !isempty(h.buys)
+        earliest = minimum(b.timestamp for b in h.buys)
+        return max(0.0, Dates.value(Millisecond(valuation_time - earliest)) / MS_PER_DAY)
+    end
+    return 0.0
 end
 
 # ==================== 现金流与 MWRR 计算 ====================
@@ -415,51 +553,140 @@ function cashflows(
     return flows
 end
 
-@inline function _npv_sum(
-    r::Float64,
-    amounts::Vector{Float64},
-    taus::Vector{Float64},
-)::Float64
+@inline function _npv_days(r::Float64, agg::Vector{Tuple{Float64,Float64}})::Float64
     denom = 1.0 + r
     denom <= 0.0 && return NaN
     s = 0.0
-    @inbounds for i in eachindex(amounts)
-        s += amounts[i] / denom^taus[i]
+    @inbounds for i in eachindex(agg)
+        c, d = agg[i]
+        s += c / denom^d
     end
     return s
 end
 
 """
-使用 `Roots.find_zero` (`Order1`) 求解 NPV(r) = 0（与 Monitor 口径一致）。
+参考 Monitor 的 `_solve_daily_xirr`：按精确天数求解日复利 XIRR（单笔二元流走解析解，多笔走区间套 `Brent` + `Order1` 兜底）。
 """
-function _solve_irr(amounts::Vector{Float64}, taus::Vector{Float64})::Float64
-    isempty(amounts) && return NaN
+function _solve_daily_xirr(
+    flows::Vector{Tuple{Float64,DateTime}};
+    valuation_time::Union{DateTime,Nothing} = nothing,
+)::Float64
+    isempty(flows) && return NaN
 
-    has_pos = false
-    has_neg = false
-    max_tau = 0.0
-    @inbounds for i in eachindex(amounts)
-        c = amounts[i]
-        c > 0.0 && (has_pos = true)
-        c < 0.0 && (has_neg = true)
-        taus[i] > max_tau && (max_tau = taus[i])
+    by_ts = Dict{DateTime,Float64}()
+    for (c, dt) in flows
+        (valuation_time !== nothing && dt > valuation_time) && continue
+        isfinite(c) || return NaN
+        by_ts[dt] = get(by_ts, dt, 0.0) + c
     end
-    (has_pos && has_neg && max_tau > 0.0) || return NaN
+    isempty(by_ts) && return NaN
 
-    let a_ref = amounts, t_ref = taus
-        f(r) = _npv_sum(r, a_ref, t_ref)
-        try
-            return Float64(find_zero(f, 0.0, Order1(); atol = 1e-6))
-        catch
-            return NaN
+    timestamps = sort!(collect(keys(by_ts)))
+    t0 = first(timestamps)
+    agg = Tuple{Float64,Float64}[]
+    sizehint!(agg, length(timestamps))
+    total_outflow = 0.0
+    total_inflow = 0.0
+    max_days = 0.0
+
+    for dt in timestamps
+        c = by_ts[dt]
+        abs(c) <= 1e-12 && continue
+        d = Dates.value(Millisecond(dt - t0)) / MS_PER_DAY
+        push!(agg, (c, d))
+        if c < 0.0
+            total_outflow += -c
+        else
+            total_inflow += c
+        end
+        d > max_days && (max_days = d)
+    end
+
+    (length(agg) >= 2 && max_days > 1e-6 && total_outflow > 0.0 && total_inflow > 0.0) ||
+        return NaN
+
+    if length(agg) == 2 && agg[1][1] < 0.0 && agg[2][1] > 0.0
+        span = agg[2][2] - agg[1][2]
+        span > 1e-6 || return NaN
+        return (agg[2][1] / (-agg[1][1]))^(1.0 / span) - 1.0
+    end
+
+    weighted_span = 0.0
+    for (c, d) in agg
+        if c < 0.0
+            weighted_span += (-c) * (max_days - d)
         end
     end
+    avg_days = max(weighted_span / total_outflow, 1e-3)
+    r0 = clamp((total_inflow / total_outflow)^(1.0 / avg_days) - 1.0, -0.95, 5.0)
+
+    f = let a = agg
+        r -> _npv_days(r, a)
+    end
+
+    f0 = f(r0)
+    isfinite(f0) || return NaN
+    abs(f0) <= 1e-10 && return r0
+
+    lo = r0
+    hi = r0
+    bracketed = false
+    if f0 > 0.0
+        step = max(0.01, abs(r0) + 0.01)
+        for _ in 1:40
+            cand = hi + step
+            fc = f(cand)
+            if isfinite(fc) && fc <= 0.0
+                hi = cand
+                bracketed = true
+                break
+            end
+            lo = cand
+            step *= 2.0
+            cand > 1.0e5 && break
+        end
+    else
+        for _ in 1:60
+            cand = -1.0 + (1.0 + lo) * 0.5
+            cand <= -1.0 + 1e-12 && break
+            fc = f(cand)
+            if isfinite(fc) && fc >= 0.0
+                lo = cand
+                bracketed = true
+                break
+            end
+            hi = cand
+        end
+    end
+
+    r = if bracketed
+        try
+            Float64(find_zero(f, (lo, hi), Brent(); atol = 1e-9, rtol = 1e-9))
+        catch
+            NaN
+        end
+    else
+        try
+            Float64(find_zero(f, r0, Order1(); atol = 1e-6))
+        catch
+            NaN
+        end
+    end
+    return (isfinite(r) && r > -1.0) ? r : NaN
+end
+
+@inline function _compound_from_daily(r_day::Float64, period_days::Int)::Float64
+    (isfinite(r_day) && r_day > -1.0) || return NaN
+    base = 1.0 + r_day
+    log_val = period_days * log(base)
+    log_val > 700.0 && return Inf
+    return exp(log_val) - 1.0
 end
 
 """
     mwrr(h::AssetHolding, current_price=nothing, period::Symbol=:year; valuation_time=now(UTC)) -> Float64
 
-计算资金加权收益率（MWRR / XIRR）。
+计算整仓汇总资金加权收益率（MWRR / XIRR）。
 - `period`: `:day`（1天）、`:month`（30天）、`:year`（365天）
 - `current_price === nothing` 时按已实现现金流计算（已清仓场景）
 - `current_price` 给定且仍有持仓时，在 `valuation_time` 追加期末市值
@@ -470,12 +697,12 @@ function mwrr(
     period::Symbol = :year;
     valuation_time::DateTime = now(UTC),
 )::Float64
-    n_period = if period === :day
-        1.0
+    period_days = if period === :day
+        1
     elseif period === :month
-        30.0
+        30
     elseif period === :year
-        365.0
+        365
     else
         throw(ArgumentError("Unsupported period: $period (expected :day, :month, or :year)"))
     end
@@ -483,24 +710,346 @@ function mwrr(
     flows = cashflows(h, current_price; valuation_time = valuation_time)
     isempty(flows) && return NaN
 
-    t0 = flows[1][2]
-    @inbounds for i in 2:length(flows)
-        flows[i][2] < t0 && (t0 = flows[i][2])
-    end
-
-    n = length(flows)
-    amounts = Vector{Float64}(undef, n)
-    taus = Vector{Float64}(undef, n)
-    @inbounds for i in 1:n
-        c, dt = flows[i]
-        amounts[i] = c
-        days = Dates.value(Millisecond(dt - t0)) / MS_PER_DAY
-        taus[i] = days / n_period
-    end
-    return _solve_irr(amounts, taus)
+    r_day = _solve_daily_xirr(
+        flows;
+        valuation_time = current_price === nothing ? nothing : valuation_time,
+    )
+    period_days == 1 && return r_day
+    return _compound_from_daily(r_day, period_days)
 end
 
-# ==================== MWRR 阈值检查 ====================
+# ==================== 分批与累计子仓 MWRR ====================
+
+function _eval_mwrr_hits(
+    r_day::Float64,
+    r_month::Float64,
+    r_year::Float64,
+    net_return::Float64,
+    effective_days::Real;
+    th_day::Union{Nothing,Real} = nothing,
+    th_month::Union{Nothing,Real} = nothing,
+    th_year::Union{Nothing,Real} = nothing,
+    min_return::Real = 0.03,
+    day_min_days::Real = 1.0,
+    month_min_days::Int = 30,
+    year_min_days::Int = 365,
+)
+    days = Float64(effective_days)
+    eligible = Symbol[]
+    days >= Float64(day_min_days) - 1e-9 && push!(eligible, :day)
+    days >= Float64(month_min_days) - 1e-9 && push!(eligible, :month)
+    days >= Float64(year_min_days) - 1e-9 && push!(eligible, :year)
+
+    hits = Symbol[]
+    min_ret = Float64(min_return)
+    if isfinite(net_return) && net_return >= min_ret - 1e-12
+        for p in eligible
+            if p === :day && th_day !== nothing && !isnan(r_day) && r_day > Float64(th_day)
+                push!(hits, :day)
+            elseif p === :month && th_month !== nothing && !isnan(r_month) && r_month > Float64(th_month)
+                push!(hits, :month)
+            elseif p === :year && th_year !== nothing && !isnan(r_year) && r_year > Float64(th_year)
+                push!(hits, :year)
+            end
+        end
+    end
+
+    return (eligible_periods = eligible, hit_periods = hits, triggered = !isempty(hits))
+end
+
+"""
+    lot_mwrr(h::AssetHolding, current_price;
+             valuation_time=now(UTC), order=:price, thresholds=MWRRThresholds(),
+             th_day=thresholds.th_day, th_month=thresholds.th_month, th_year=thresholds.th_year,
+             min_return=thresholds.min_return, day_min_days=thresholds.day_min_days,
+             month_min_days=thresholds.month_min_days, year_min_days=thresholds.year_min_days,
+             sell_fee_rate=0.0)
+
+参考 Monitor 的 `lot_mwrr` 口径，基于 LIFO 未平仓批次计算：
+1. 每笔未平仓批次各自的净收益与日/月/年 MWRR；
+2. 按 `order`（`:price` 按含买费单位成本从低到高，`:date` 按买入时间从新到旧）逐级累计合并子仓的综合 MWRR。
+
+短持有期护栏：
+- 累计净收益率低于 `min_return` 不触发；
+- 持有天数不足 `day_min_days` / `month_min_days` / `year_min_days` 不与对应周期档位比较。
+"""
+function lot_mwrr(
+    h::AssetHolding,
+    current_price::Real;
+    valuation_time::DateTime = now(UTC),
+    thresholds::MWRRThresholds = MWRRThresholds(),
+    order::Symbol = thresholds.lot_order,
+    th_day::Union{Nothing,Real} = thresholds.th_day,
+    th_month::Union{Nothing,Real} = thresholds.th_month,
+    th_year::Union{Nothing,Real} = thresholds.th_year,
+    min_return::Real = thresholds.min_return,
+    day_min_days::Real = thresholds.day_min_days,
+    month_min_days::Int = thresholds.month_min_days,
+    year_min_days::Int = thresholds.year_min_days,
+    sell_fee_rate::Real = 0.0,
+)
+    order in (:price, :date) ||
+        throw(ArgumentError("order 仅支持 :price 或 :date，收到: $order"))
+    month_min_days >= 1 || throw(ArgumentError("month_min_days 必须 >= 1"))
+    year_min_days >= month_min_days ||
+        throw(ArgumentError("year_min_days 必须 >= month_min_days"))
+    fee_rate = Float64(sell_fee_rate)
+    (isfinite(fee_rate) && fee_rate >= 0.0 && fee_rate < 1.0) ||
+        throw(ArgumentError("sell_fee_rate 必须满足 0 <= rate < 1，收到: $sell_fee_rate"))
+
+    px = Float64(current_price)
+    (isfinite(px) && px > 0.0) ||
+        throw(ArgumentError("current_price 必须为正数，得到 $current_price"))
+
+    raw_lots = open_lots(h; valuation_time = valuation_time)
+
+    LotEval = @NamedTuple{
+        timestamp::DateTime,
+        price::Float64,
+        unit_cost::Float64,
+        quantity::Float64,
+        cost::Float64,
+        buy_fee::Float64,
+        holding_days::Float64,
+        sell_fee::Float64,
+        net_proceeds::Float64,
+        net_profit::Float64,
+        net_return::Float64,
+        r_day::Float64,
+        r_month::Float64,
+        r_year::Float64,
+        eligible_periods::Vector{Symbol},
+        hit_periods::Vector{Symbol},
+        triggered::Bool,
+        source::Symbol,
+    }
+
+    evaluated = Tuple{LotEval,OpenLot}[]
+    sizehint!(evaluated, length(raw_lots))
+
+    for lot in raw_lots
+        days = max(0.0, Dates.value(Millisecond(valuation_time - lot.timestamp)) / MS_PER_DAY)
+        unit_cost = lot.quantity > _QTY_EPS ? lot.cost / lot.quantity : NaN
+        gross = px * lot.quantity
+        sell_fee = gross * fee_rate
+        net_proceeds = gross - sell_fee
+        net_profit = net_proceeds - lot.cost
+        net_return = lot.cost > 0.0 ? net_profit / lot.cost : NaN
+
+        r_day = NaN
+        r_month = NaN
+        r_year = NaN
+        if days > 1e-6 && lot.cost > 0.0 && net_proceeds > 0.0
+            flows = Tuple{Float64,DateTime}[
+                (-lot.cost, lot.timestamp),
+                (net_proceeds, valuation_time),
+            ]
+            r_day = _solve_daily_xirr(flows; valuation_time = valuation_time)
+            r_month = _compound_from_daily(r_day, 30)
+            r_year = _compound_from_daily(r_day, 365)
+        end
+
+        eval_state = if lot.cost > 0.0
+            _eval_mwrr_hits(
+                r_day,
+                r_month,
+                r_year,
+                net_return,
+                days;
+                th_day = th_day,
+                th_month = th_month,
+                th_year = th_year,
+                min_return = min_return,
+                day_min_days = day_min_days,
+                month_min_days = month_min_days,
+                year_min_days = year_min_days,
+            )
+        else
+            (eligible_periods = Symbol[], hit_periods = Symbol[], triggered = false)
+        end
+
+        entry = (
+            timestamp = lot.timestamp,
+            price = lot.price,
+            unit_cost = unit_cost,
+            quantity = lot.quantity,
+            cost = lot.cost,
+            buy_fee = lot.buy_fee,
+            holding_days = days,
+            sell_fee = sell_fee,
+            net_proceeds = net_proceeds,
+            net_profit = net_profit,
+            net_return = net_return,
+            r_day = r_day,
+            r_month = r_month,
+            r_year = r_year,
+            eligible_periods = eval_state.eligible_periods,
+            hit_periods = eval_state.hit_periods,
+            triggered = eval_state.triggered,
+            source = lot.source,
+        )
+        push!(evaluated, (entry, lot))
+    end
+
+    if order === :price
+        sort!(
+            evaluated,
+            by = x -> (
+                isnan(x[1].unit_cost) ? Inf : x[1].unit_cost,
+                -Dates.value(x[1].timestamp),
+            ),
+        )
+    else
+        sort!(
+            evaluated,
+            by = x -> (
+                -Dates.value(x[1].timestamp),
+                isnan(x[1].unit_cost) ? Inf : x[1].unit_cost,
+            ),
+        )
+    end
+
+    lots_sorted = LotEval[x[1] for x in evaluated]
+    valid_pairs = filter(x -> x[1].cost > 0.0 && x[1].holding_days > 1e-6, evaluated)
+
+    TrancheEval = @NamedTuple{
+        lot_count::Int,
+        quantity::Float64,
+        avg_price::Float64,
+        avg_cost::Float64,
+        cost::Float64,
+        weighted_days::Float64,
+        earliest_time::DateTime,
+        latest_time::DateTime,
+        sell_fee::Float64,
+        net_proceeds::Float64,
+        net_profit::Float64,
+        net_return::Float64,
+        r_day::Float64,
+        r_month::Float64,
+        r_year::Float64,
+        eligible_periods::Vector{Symbol},
+        hit_periods::Vector{Symbol},
+        triggered::Bool,
+        lots::Vector{LotEval},
+    }
+
+    tranches = TrancheEval[]
+    sizehint!(tranches, length(valid_pairs))
+
+    cum_qty = 0.0
+    cum_price_num = 0.0
+    cum_cost = 0.0
+    cum_days_num = 0.0
+    cum_flows = Tuple{Float64,DateTime}[]
+    cum_lots = LotEval[]
+    earliest_ts = valuation_time
+    latest_ts = DateTime(1)
+
+    for k in eachindex(valid_pairs)
+        le, raw = valid_pairs[k]
+        cum_qty += le.quantity
+        cum_price_num += le.price * le.quantity
+        cum_cost += le.cost
+        cum_days_num += le.cost * le.holding_days
+        push!(cum_lots, le)
+        push!(cum_flows, (-raw.cost, raw.timestamp))
+        if k == 1
+            earliest_ts = le.timestamp
+            latest_ts = le.timestamp
+        else
+            le.timestamp < earliest_ts && (earliest_ts = le.timestamp)
+            le.timestamp > latest_ts && (latest_ts = le.timestamp)
+        end
+
+        gross = px * cum_qty
+        sell_fee = gross * fee_rate
+        net_proceeds = gross - sell_fee
+        net_profit = net_proceeds - cum_cost
+        net_return = cum_cost > 0.0 ? net_profit / cum_cost : NaN
+        weighted_days = cum_cost > 0.0 ? cum_days_num / cum_cost : 0.0
+
+        r_day = NaN
+        r_month = NaN
+        r_year = NaN
+        if net_proceeds > 0.0
+            flows_k = copy(cum_flows)
+            push!(flows_k, (net_proceeds, valuation_time))
+            r_day = _solve_daily_xirr(flows_k; valuation_time = valuation_time)
+            r_month = _compound_from_daily(r_day, 30)
+            r_year = _compound_from_daily(r_day, 365)
+        end
+
+        eval_state = _eval_mwrr_hits(
+            r_day,
+            r_month,
+            r_year,
+            net_return,
+            weighted_days;
+            th_day = th_day,
+            th_month = th_month,
+            th_year = th_year,
+            min_return = min_return,
+            day_min_days = day_min_days,
+            month_min_days = month_min_days,
+            year_min_days = year_min_days,
+        )
+
+        push!(
+            tranches,
+            (
+                lot_count = k,
+                quantity = cum_qty,
+                avg_price = cum_price_num / cum_qty,
+                avg_cost = cum_cost / cum_qty,
+                cost = cum_cost,
+                weighted_days = weighted_days,
+                earliest_time = earliest_ts,
+                latest_time = latest_ts,
+                sell_fee = sell_fee,
+                net_proceeds = net_proceeds,
+                net_profit = net_profit,
+                net_return = net_return,
+                r_day = r_day,
+                r_month = r_month,
+                r_year = r_year,
+                eligible_periods = eval_state.eligible_periods,
+                hit_periods = eval_state.hit_periods,
+                triggered = eval_state.triggered,
+                lots = copy(cum_lots),
+            ),
+        )
+    end
+
+    triggered_lots = filter(l -> l.triggered, lots_sorted)
+    profitable_lots = filter(l -> isfinite(l.net_profit) && l.net_profit > 0.0, lots_sorted)
+
+    best_triggered_tranche = nothing
+    for t in tranches
+        if t.triggered
+            best_triggered_tranche = t
+        end
+    end
+
+    best_profitable_tranche = nothing
+    for t in tranches
+        if isfinite(t.net_profit) && t.net_profit > 0.0
+            best_profitable_tranche = t
+        end
+    end
+
+    return (
+        lots = lots_sorted,
+        tranches = tranches,
+        triggered_lots = triggered_lots,
+        best_triggered_tranche = best_triggered_tranche,
+        profitable_lots = profitable_lots,
+        best_profitable_tranche = best_profitable_tranche,
+        order = order,
+    )
+end
+
+# ==================== MWRR 阈值检查与格式化 ====================
 
 @inline function _fmt_pct(r::Float64)::String
     isnan(r) && return "NaN"
@@ -510,11 +1059,158 @@ end
     return @sprintf("%.2f%%", pct)
 end
 
+@inline function _fmt_signed_pct(r::Float64)::String
+    isfinite(r) || return "NaN"
+    pct = r * 100.0
+    return @sprintf("%+.2f%%", pct)
+end
+
+@inline function _fmt_qty(q::Float64)::String
+    q == 0.0 && return "0"
+    abs(q) >= 1.0 && return string(round(q; digits = 4))
+    return string(round(q; sigdigits = 4))
+end
+
+@inline function _fmt_lot_date(dt::DateTime, ref_time::DateTime)::String
+    return year(dt) == year(ref_time) ? Dates.format(dt, "mm-dd") : Dates.format(dt, "yyyy-mm-dd")
+end
+
+@inline function _lot_order_label(order::Symbol)::String
+    return order === :date ? "按时间从新到旧" : "按成本从低到高"
+end
+
+function _fmt_period_rates(
+    periods::AbstractVector{Symbol},
+    r_day::Float64,
+    r_month::Float64,
+    r_year::Float64;
+    verbose::Bool = false,
+)::String
+    parts = String[]
+    for p in periods
+        if p === :day && !isnan(r_day)
+            push!(parts, string(verbose ? "日MWRR " : "日", _fmt_pct(r_day)))
+        elseif p === :month && !isnan(r_month)
+            push!(parts, string(verbose ? "月MWRR " : "月", _fmt_pct(r_month)))
+        elseif p === :year && !isnan(r_year)
+            push!(parts, string(verbose ? "年MWRR " : "年", _fmt_pct(r_year)))
+        end
+    end
+    return join(parts, " / ")
+end
+
+function _format_lot_lines(
+    h::AssetHolding,
+    lot_res,
+    valuation_time::DateTime;
+    max_show::Int = 10,
+)::Vector{String}
+    isempty(lot_res.lots) && return String[]
+    lines = String[]
+    unit_suffix = isempty(h.base_asset) ? "" : " $(h.base_asset)"
+
+    n_lots = length(lot_res.lots)
+    shown = min(max_show, n_lots)
+    for i in 1:shown
+        l = lot_res.lots[i]
+        rate_str = string(
+            "日 ", _fmt_pct(l.r_day),
+            " / 月 ", _fmt_pct(l.r_month),
+            " / 年 ", _fmt_pct(l.r_year),
+        )
+        tag = if l.triggered
+            hit_str = _fmt_period_rates(l.hit_periods, l.r_day, l.r_month, l.r_year; verbose = true)
+            isempty(hit_str) ? " [达标]" : " [达标: $(hit_str)]"
+        else
+            ""
+        end
+        push!(
+            lines,
+            string(
+                "- ",
+                _fmt_lot_date(l.timestamp, valuation_time),
+                " ",
+                _fmt_qty(l.quantity),
+                unit_suffix,
+                " @ ",
+                round(l.price; sigdigits = 8),
+                " | ",
+                rate_str,
+                " | 浮盈率 ",
+                _fmt_signed_pct(l.net_return),
+                " | 持有 ",
+                @sprintf("%.1f", l.holding_days),
+                "天",
+                tag,
+            ),
+        )
+    end
+    if n_lots > shown
+        push!(lines, "- ... 等共 $(n_lots) 笔未平仓批次")
+    end
+
+    tr = lot_res.best_triggered_tranche
+    if tr !== nothing && (tr.lot_count >= 2 || isempty(lot_res.triggered_lots))
+        tr_rates = _fmt_period_rates(tr.hit_periods, tr.r_day, tr.r_month, tr.r_year; verbose = true)
+        push!(
+            lines,
+            string(
+                "- 累计子仓(",
+                _lot_order_label(lot_res.order),
+                ", ",
+                tr.lot_count,
+                "笔共",
+                _fmt_qty(tr.quantity),
+                unit_suffix,
+                ", 均",
+                round(tr.avg_price; sigdigits = 8),
+                ", 浮盈率 ",
+                _fmt_signed_pct(tr.net_return),
+                isempty(tr_rates) ? "" : string(", ", tr_rates),
+                ") → 可止盈",
+                _fmt_qty(tr.quantity),
+                unit_suffix,
+            ),
+        )
+    elseif tr === nothing
+        tr_p = lot_res.best_profitable_tranche
+        if tr_p !== nothing && tr_p.lot_count >= 2
+            push!(
+                lines,
+                string(
+                    "- 盈利子仓(",
+                    _lot_order_label(lot_res.order),
+                    ", ",
+                    tr_p.lot_count,
+                    "笔共",
+                    _fmt_qty(tr_p.quantity),
+                    unit_suffix,
+                    ", 均",
+                    round(tr_p.avg_price; sigdigits = 8),
+                    ", 浮盈率 ",
+                    _fmt_signed_pct(tr_p.net_return),
+                    ", 日 ",
+                    _fmt_pct(tr_p.r_day),
+                    " / 月 ",
+                    _fmt_pct(tr_p.r_month),
+                    " / 年 ",
+                    _fmt_pct(tr_p.r_year),
+                    ")",
+                ),
+            )
+        end
+    end
+
+    return lines
+end
+
 """
     check_mwrr(h::AssetHolding, current_price::Real; thresholds=MWRRThresholds(), valuation_time=now(UTC)) -> MWRRCheckResult
 
-参考 Monitor 的 `check_mwrr` 口径，检查当前价格下的日/月/年 MWRR 是否超过设定阈值。
-同时受 `thresholds.min_return` 与各周期最小持有天数约束，防止刚建仓时年化虚高误报。
+参考 Monitor 的 `check_mwrr` 口径：
+1. 先通过 `lot_mwrr` 分别计算每笔 LIFO 未平仓批次与累计子仓的日/月/年 MWRR；
+2. 再计算整仓汇总的日/月/年 MWRR；
+3. 整仓或任意分批/累计子仓命中阈值时均置 `triggered = true`（受 `min_return` 与各周期最小持有天数约束）。
 """
 function check_mwrr(
     h::AssetHolding,
@@ -528,12 +1224,23 @@ function check_mwrr(
         return MWRRCheckResult(
             h.symbol, false, String[], price, qty, 0.0, NaN, 0.0, NaN, NaN, NaN,
             "$(h.symbol) 无有效持仓",
+            false, String[], nothing,
         )
     end
 
+    # 1. 先计算每笔 LIFO 未平仓批次与累计子仓 MWRR
+    lot_res = lot_mwrr(
+        h,
+        price;
+        valuation_time = valuation_time,
+        thresholds = thresholds,
+    )
+    has_lot_hit = !isempty(lot_res.triggered_lots) || lot_res.best_triggered_tranche !== nothing
+
+    # 2. 再计算整仓汇总 MWRR
     r_day = mwrr(h, price, :day; valuation_time = valuation_time)
-    r_month = mwrr(h, price, :month; valuation_time = valuation_time)
-    r_year = mwrr(h, price, :year; valuation_time = valuation_time)
+    r_month = _compound_from_daily(r_day, 30)
+    r_year = _compound_from_daily(r_day, 365)
 
     eff_days = whole_holding_effective_days(h; valuation_time = valuation_time)
     p, cum_rate = profit(h, price)
@@ -547,30 +1254,48 @@ function check_mwrr(
     end
     min_ok = isfinite(eff_return) && eff_return >= thresholds.min_return - 1e-12
 
-    hits = String[]
+    whole_hits = String[]
     if min_ok
         if eff_days >= thresholds.day_min_days - 1e-9 && !isnan(r_day) && r_day > thresholds.th_day
-            push!(hits, "日MWRR $(_fmt_pct(r_day)) > $(_fmt_pct(thresholds.th_day))")
+            push!(whole_hits, "日MWRR $(_fmt_pct(r_day)) > $(_fmt_pct(thresholds.th_day))")
         end
         if eff_days >= Float64(thresholds.month_min_days) - 1e-9 && !isnan(r_month) && r_month > thresholds.th_month
-            push!(hits, "月MWRR $(_fmt_pct(r_month)) > $(_fmt_pct(thresholds.th_month))")
+            push!(whole_hits, "月MWRR $(_fmt_pct(r_month)) > $(_fmt_pct(thresholds.th_month))")
         end
         if eff_days >= Float64(thresholds.year_min_days) - 1e-9 && !isnan(r_year) && r_year > thresholds.th_year
-            push!(hits, "年MWRR $(_fmt_pct(r_year)) > $(_fmt_pct(thresholds.th_year))")
+            push!(whole_hits, "年MWRR $(_fmt_pct(r_year)) > $(_fmt_pct(thresholds.th_year))")
         end
     end
 
-    triggered = !isempty(hits)
-    summary = if triggered
+    hits = copy(whole_hits)
+    if has_lot_hit && (isempty(whole_hits) || length(lot_res.lots) >= 2)
+        if !isempty(lot_res.triggered_lots)
+            push!(hits, "分批达标 $(length(lot_res.triggered_lots))笔")
+        elseif lot_res.best_triggered_tranche !== nothing
+            push!(hits, "累计子仓达标 $(lot_res.best_triggered_tranche.lot_count)笔")
+        end
+    end
+
+    triggered = !isempty(whole_hits) || has_lot_hit
+    summary = if !isempty(whole_hits)
         string(
-            h.symbol, " 现价 ", round(price; sigdigits = 8),
-            " | 命中: ", join(hits, ", "),
+            h.symbol,
+            " | 命中: ", join(whole_hits, ", "),
+            " | 浮盈率 ", _fmt_pct(eff_return),
+            " | 持有 ", @sprintf("%.1f", eff_days), "天",
+        )
+    elseif has_lot_hit
+        string(
+            h.symbol,
+            " | 整仓未达标(分批达标) | 日 ", _fmt_pct(r_day),
+            " / 月 ", _fmt_pct(r_month),
+            " / 年 ", _fmt_pct(r_year),
             " | 浮盈率 ", _fmt_pct(eff_return),
             " | 持有 ", @sprintf("%.1f", eff_days), "天",
         )
     else
         string(
-            h.symbol, " 现价 ", round(price; sigdigits = 8),
+            h.symbol,
             " | 日 ", _fmt_pct(r_day),
             " / 月 ", _fmt_pct(r_month),
             " / 年 ", _fmt_pct(r_year),
@@ -578,6 +1303,8 @@ function check_mwrr(
             " | 持有 ", @sprintf("%.1f", eff_days), "天",
         )
     end
+
+    lot_lines = _format_lot_lines(h, lot_res, valuation_time)
 
     return MWRRCheckResult(
         h.symbol,
@@ -592,17 +1319,22 @@ function check_mwrr(
         r_month,
         r_year,
         summary,
+        has_lot_hit,
+        lot_lines,
+        lot_res,
     )
 end
 
-"""格式化持仓 MWRR 概览字符串（用于控制台状态输出）。"""
+"""格式化持仓 MWRR 概览字符串（含每笔未平仓批次与整仓汇总，用于控制台状态输出）。"""
 function format_holding_mwrr(
     h::AssetHolding,
     current_price::Real;
+    thresholds::MWRRThresholds = MWRRThresholds(),
     valuation_time::DateTime = now(UTC),
 )::String
-    res = check_mwrr(h, current_price; valuation_time = valuation_time)
-    return res.summary
+    res = check_mwrr(h, current_price; thresholds = thresholds, valuation_time = valuation_time)
+    isempty(res.lot_lines) && return res.summary
+    return string(res.summary, "\n", join(("  " * line for line in res.lot_lines), "\n"))
 end
 
 # ==================== 从已有 Binance API 同步持仓 ====================
@@ -757,6 +1489,15 @@ function load_mwrr_config(path::AbstractString = "config.toml")
     sec = get(data, "mwrr", nothing)
     sec isa AbstractDict || return defaults
 
+    raw_order = lowercase(strip(String(get(sec, "lot_order", String(default_th.lot_order)))))
+    lot_order = if raw_order == "price"
+        :price
+    elseif raw_order == "date"
+        :date
+    else
+        throw(ArgumentError("config.toml [mwrr].lot_order 仅支持 \"price\" 或 \"date\"，收到: $raw_order"))
+    end
+
     th = MWRRThresholds(
         th_day = Float64(get(sec, "th_day", default_th.th_day)),
         th_month = Float64(get(sec, "th_month", default_th.th_month)),
@@ -765,6 +1506,7 @@ function load_mwrr_config(path::AbstractString = "config.toml")
         day_min_days = Float64(get(sec, "day_min_days", default_th.day_min_days)),
         month_min_days = Int(get(sec, "month_min_days", default_th.month_min_days)),
         year_min_days = Int(get(sec, "year_min_days", default_th.year_min_days)),
+        lot_order = lot_order,
     )
     return (
         enabled = Bool(get(sec, "enabled", defaults.enabled)),

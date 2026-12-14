@@ -121,6 +121,8 @@ th_month = 0.10
 th_year = 1.30
 # Minimum net return required before triggering MWRR alerts (0.03 = 3%).
 min_return = 0.03
+# Cumulative tranche ordering for per-lot MWRR ("price" = lowest cost first, "date" = newest first).
+lot_order = "price"
 # Lookback days when syncing spot trades and convert history on startup.
 lookback_days = 365
 # Cooldown in seconds between repeated MWRR alert notifications.

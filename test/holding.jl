@@ -72,6 +72,105 @@ using Binance
         res_mon = check_mwrr(h, 125.0; thresholds = th, valuation_time = t0 + Day(40))
         @test res_mon.triggered
         @test any(s -> occursin("月MWRR", s), res_mon.hits)
+        # Summary line must not repeat current price (already shown in title)
+        @test !occursin("现价", res_low.summary)
+        @test !occursin("现价", res_day.summary)
+        @test !occursin("现价", res_mon.summary)
+    end
+
+    @testset "LIFO open_lots & per-lot / cumulative lot_mwrr" begin
+        val_t = DateTime(2026, 12, 14, 0, 0, 0)
+
+        # 1. LIFO sell matching & closed round-trip isolation
+        h = AssetHolding("BTCUSDT")
+        # Historical closed round-trip should not appear in open_lots
+        buy!(h, 90000.0, 0.1; fee = 9.0, timestamp = DateTime(2026, 1, 10))
+        sell!(h, 80000.0, 0.1; fee = 8.0, timestamp = DateTime(2026, 2, 10))
+        # Open round-trip: buy 0.1 @ 80000, buy 0.2 @ 50000, sell 0.1 @ 55000 (LIFO reduces 0.2 lot to 0.1)
+        buy!(h, 80000.0, 0.1; fee = 8.0, timestamp = DateTime(2026, 9, 1))
+        buy!(h, 50000.0, 0.2; fee = 10.0, timestamp = DateTime(2026, 11, 20))
+        sell!(h, 55000.0, 0.1; fee = 5.5, timestamp = DateTime(2026, 11, 25))
+        # Third buy: 0.1 @ 40000 (10 days before valuation)
+        buy!(h, 40000.0, 0.1; fee = 4.0, timestamp = val_t - Day(10))
+
+        lots = open_lots(h; valuation_time = val_t)
+        @test length(lots) == 3
+        @test lots[1].timestamp == DateTime(2026, 9, 1)
+        @test isapprox(lots[1].quantity, 0.1; atol = 1e-12)
+        @test isapprox(lots[1].cost, 8008.0; atol = 1e-9)
+
+        @test lots[2].timestamp == DateTime(2026, 11, 20)
+        @test isapprox(lots[2].quantity, 0.1; atol = 1e-12)
+        @test isapprox(lots[2].cost, 5005.0; atol = 1e-9)
+        @test isapprox(lots[2].buy_fee, 5.0; atol = 1e-9)
+
+        @test lots[3].timestamp == val_t - Day(10)
+        @test isapprox(lots[3].quantity, 0.1; atol = 1e-12)
+        @test isapprox(lots[3].cost, 4004.0; atol = 1e-9)
+
+        # 2. Per-lot triggers even when whole holding is underwater
+        # Price = 46000: whole holding is at a loss, but 40000 lot (+14.9% in 10d) hits day MWRR > 0.5%
+        th = MWRRThresholds(
+            th_day = 0.005,
+            th_month = 0.10,
+            th_year = 1.30,
+            min_return = 0.03,
+            day_min_days = 1.0,
+            month_min_days = 30,
+            year_min_days = 365,
+            lot_order = :price,
+        )
+        lres = lot_mwrr(h, 46000.0; valuation_time = val_t, thresholds = th)
+        @test length(lres.lots) == 3
+        # Sorted by unit_cost ascending (:price): 40000, 50000, 80000
+        @test [l.price for l in lres.lots] == [40000.0, 50000.0, 80000.0]
+        @test lres.lots[1].triggered
+        @test lres.lots[1].eligible_periods == [:day]
+        @test lres.lots[1].hit_periods == [:day]
+        @test !lres.lots[2].triggered
+        @test !lres.lots[3].triggered
+        @test length(lres.triggered_lots) == 1
+        @test lres.best_triggered_tranche !== nothing
+        @test lres.best_triggered_tranche.lot_count == 1
+        @test isapprox(lres.best_triggered_tranche.quantity, 0.1; atol = 1e-12)
+
+        # :date order sorts newest first
+        lres_date = lot_mwrr(h, 46000.0; valuation_time = val_t, thresholds = th, order = :date)
+        @test [l.timestamp for l in lres_date.lots] == [
+            val_t - Day(10),
+            DateTime(2026, 11, 20),
+            DateTime(2026, 9, 1),
+        ]
+
+        # check_mwrr reports both per-lot lines and whole summary, triggering on lot hit
+        cres = check_mwrr(h, 46000.0; thresholds = th, valuation_time = val_t)
+        @test cres.r_day < 0.0
+        @test cres.triggered
+        @test cres.lot_triggered
+        @test any(s -> occursin("分批达标", s), cres.hits)
+        @test occursin("整仓未达标(分批达标)", cres.summary)
+        @test !occursin("现价", cres.summary)
+        @test length(cres.lot_lines) == 3
+        @test any(l -> occursin("[达标:", l), cres.lot_lines)
+
+        formatted = format_holding_mwrr(h, 46000.0; thresholds = th, valuation_time = val_t)
+        @test !occursin("现价", formatted)
+        @test occursin("40000.0", formatted)
+        @test occursin("50000.0", formatted)
+        @test occursin("80000.0", formatted)
+
+        # 3. Cumulative tranche of 2 lots hits while 3rd high-cost lot drags down whole holding
+        # Price = 54000: 40000 lot & 50000 lot combined (avg 45000) both trigger
+        lres2 = lot_mwrr(h, 54000.0; valuation_time = val_t, thresholds = th)
+        @test lres2.tranches[1].triggered
+        @test lres2.tranches[2].triggered
+        @test !lres2.tranches[3].triggered
+        @test lres2.best_triggered_tranche.lot_count == 2
+        @test isapprox(lres2.best_triggered_tranche.quantity, 0.2; atol = 1e-12)
+        @test isapprox(lres2.best_triggered_tranche.avg_price, 45000.0; atol = 1e-9)
+
+        cres2 = check_mwrr(h, 54000.0; thresholds = th, valuation_time = val_t)
+        @test any(l -> occursin("累计子仓", l), cres2.lot_lines)
     end
 
     @testset "Update from Trade & ConvertTradeFlow" begin
@@ -127,6 +226,7 @@ using Binance
         @test def_cfg.thresholds.th_month == 0.10
         @test def_cfg.thresholds.th_year == 1.30
         @test def_cfg.thresholds.min_return == 0.03
+        @test def_cfg.thresholds.lot_order === :price
         @test def_cfg.lookback_days == 365
         @test def_cfg.alert_cooldown == 300.0
 
@@ -141,6 +241,7 @@ using Binance
             day_min_days = 2.0
             month_min_days = 45
             year_min_days = 400
+            lot_order = "date"
             lookback_days = 180
             alert_cooldown = 600.0
             """)
@@ -154,6 +255,7 @@ using Binance
             @test cfg.thresholds.day_min_days == 2.0
             @test cfg.thresholds.month_min_days == 45
             @test cfg.thresholds.year_min_days == 400
+            @test cfg.thresholds.lot_order === :date
             @test cfg.lookback_days == 180
             @test cfg.alert_cooldown == 600.0
         end

@@ -190,10 +190,10 @@ export load_config
 export send_to_ntfy, notify_ntfy, install_ntfy_logger!, restore_logger!, NtfyLogger
 
 # Export Holding & MWRR functions
-export Holding, HoldingTrade, AssetHolding, MWRRThresholds, MWRRCheckResult
+export Holding, HoldingTrade, AssetHolding, OpenLot, MWRRThresholds, MWRRCheckResult
 export buy!, sell!, transfer_in!, current_quantity, total_buy_cost, proceeds, total_fee
 export holding_cost_per_unit, current_value, profit, position_profit_rate
-export whole_holding_effective_days, cashflows, mwrr, check_mwrr
+export open_lots, whole_holding_effective_days, cashflows, mwrr, lot_mwrr, check_mwrr
 export update_holding_from_trades!, update_holding_from_convert!, sync_holding!
 export format_holding_mwrr, load_mwrr_config
 
