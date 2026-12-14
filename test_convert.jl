@@ -7,7 +7,7 @@
 #   - 走 RESTClient，不占用现货撮合的下单频率配额
 #
 # 本文件覆盖：
-#   示例 1  单币种闪兑策略（最少参数）
+#   示例 1  单币种闪兑策略（Wyckoff 买入观察或普通闪兑）
 #   示例 2  单币种 + 技术分析 + 风险管理 + 威科夫支撑阻力注入（推荐）
 #   示例 3  多币种闪兑策略
 #   示例 4  查询历史闪兑订单
@@ -56,10 +56,14 @@ const CONFIG_FILE = "config.toml"
 
 run_convert_strategy(;
     symbol = "BTCUSDT",
-    buy_prices = [50000.0, 40000.0, 30000.0],
+    buy_prices = [35000.0, 25000.0, 15000.0],
     buy_quantities = [1.0, 1.0, 1.0],       # USDT 金额（is_quote_qty=true）
-    sell_prices = [88000.0, 99000.0, 110000.0],
+    sell_prices = [60000.0, 88000.0, 990000.0],
     sell_quote_amounts= [1.0, 1.0, 1.0],
+    wyckoff_buy_watch = true,               # 触价只观察、不买入
+    enable_squeeze = true,          # ← 开启实时挤压监测(仅日志)
+    squeeze_daily_interval = "1d",    # ← 挤压周期,原策略锚定 4h;也可 "30m"
+    squeeze_vol_interval = "4h",
     config_file = CONFIG_FILE,
 )
 
@@ -89,7 +93,7 @@ run_convert_strategy(;
 #   5. 构造 RiskManager 控制日亏损上限与下单冷却期
 #
 # 返回的日线支撑阻力位要通过 support_levels / resistance_levels 注入给威科夫分析器，
-# 否则 Spring / UTAD 只能拿当前窗口的高低点当代用品（等于「创新低就报 Spring」的循环论证）。
+# 不注入时，Spring / UTAD 会使用形态开始前已收盘的小时区间边界。
 
 config_file = CONFIG_FILE
 symbol = "BTCUSDT"

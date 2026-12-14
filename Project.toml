@@ -1,6 +1,6 @@
 name = "Binance"
 uuid = "cea3082c-a500-42ba-b008-7fc426d310bc"
-version = "0.19.3"
+version = "0.20.0"
 authors = ["rzhli <tayuebuliuhen@gmail.com>"]
 
 [deps]
@@ -15,6 +15,7 @@ Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 OpenSSL = "4d8831e6-92b7-49fb-bdf8-b643e874388c"
 Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Roots = "f2b01f46-fcfa-551c-844a-d8ac1e96c665"
 SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 StructUtils = "ec057cc2-7a8d-4b58-b3b3-92acb9f63b42"
@@ -29,6 +30,7 @@ HTTP = "2.8.0"
 JSON = "1.7.1"
 OpenSSL = "1.6.1"
 Printf = "1.11.0"
+Roots = "3.0.16"
 Sockets = "1.11.0"
 StructUtils = "2.8.5"
 URIs = "1.6.1"

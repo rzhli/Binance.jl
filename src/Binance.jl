@@ -15,6 +15,7 @@ include("Events.jl")
 include("WebSocketAPI.jl")
 include("OrderBookManager.jl")
 include("Notifier.jl")
+include("Holding.jl")
 
 # Import from submodules
 using .Config
@@ -32,6 +33,7 @@ using .Signature
 using .Events
 using .OrderBookManagers
 using .Notifier
+using .Holding
 
 # Resolve names intentionally shared by REST and WebSocket APIs. Keeping these
 # methods at the package root preserves one dispatch-based public API without
@@ -186,5 +188,13 @@ export load_config
 
 # Export ntfy notification helpers
 export send_to_ntfy, notify_ntfy, install_ntfy_logger!, restore_logger!, NtfyLogger
+
+# Export Holding & MWRR functions
+export Holding, HoldingTrade, AssetHolding, MWRRThresholds, MWRRCheckResult
+export buy!, sell!, transfer_in!, current_quantity, total_buy_cost, proceeds, total_fee
+export holding_cost_per_unit, current_value, profit, position_profit_rate
+export whole_holding_effective_days, cashflows, mwrr, check_mwrr
+export update_holding_from_trades!, update_holding_from_convert!, sync_holding!
+export format_holding_mwrr, load_mwrr_config
 
 end # module Binance

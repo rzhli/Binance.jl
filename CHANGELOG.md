@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-14
+
+### Added
+- **Holding tracking and MWRR calculation (`Binance.Holding`).** Added
+  `AssetHolding`, `HoldingTrade`, `MWRRThresholds`, `MWRRCheckResult`, and
+  trade recording helpers (`buy!`, `sell!`, `transfer_in!`, `current_quantity`,
+  `holding_cost_per_unit`, `profit`, `position_profit_rate`,
+  `whole_holding_effective_days`).
+- **MWRR / XIRR solver powered by `Roots.jl`.** Added `cashflows`, `mwrr`
+  (supporting `:day`, `:month`, `:year` compounding periods), `check_mwrr`
+  (with daily/monthly/annual thresholds, minimum return gating, and effective
+  holding-day gating), and `format_holding_mwrr`.
+- **REST API holding sync.** Added `update_holding_from_trades!`,
+  `update_holding_from_convert!`, and `sync_holding!` to reconstruct holdings
+  from existing `get_my_trades` and `convert_trade_flow` APIs with automatic
+  deduplication and 29-day window pagination.
+- **`[mwrr]` configuration support.** Added `load_mwrr_config` and `[mwrr]`
+  section in `config_example.toml` for configuring MWRR alert thresholds,
+  history lookback days, and notification cooldown.
+
 ## [0.19.3] - 2026-12-05
 
 ### Added

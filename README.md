@@ -24,6 +24,18 @@ Binance.jl provides complete access to Binance's trading infrastructure:
 
 ## Recent Updates
 
+### v0.20.0 - Holding MWRR tracking and threshold alerts (2026-12-14)
+
+Added the `Holding` module (`src/Holding.jl`) for tracking spot/convert
+positions and calculating Money-Weighted Rate of Return (MWRR / XIRR via
+`Roots.jl`):
+- Reconstruct holdings from existing REST APIs (`get_my_trades` and
+  `convert_trade_flow`) via `sync_holding!`.
+- Calculate daily, monthly, and annual MWRR with `mwrr` and evaluate alert
+  thresholds with `check_mwrr` (`MWRRThresholds`).
+- Configure MWRR thresholds, lookback window, and alert cooldown under `[mwrr]`
+  in `config.toml` (loaded via `load_mwrr_config`, enabled by default).
+
 ### v0.19.3 - Confirmed Convert fill prices (2026-12-05)
 
 Use `convert_wait_order_status` to distinguish pending, completed, and failed
@@ -528,8 +540,8 @@ records are forwarded as notifications. The example above does not place trades.
 The four files below drive a full trading strategy. They `include` the `strategy/`
 directory, which is gitignored (personal trading strategies, not shipped with the
 package), so a fresh clone will hit `SystemError: opening file .../strategy/...`.
-They are here to document the high-level entry points; every order-placing call is
-commented out by default.
+They document the high-level entry points. Review the active calls before running
+these scripts: they can place real orders.
 
 | File | Description |
 |------|-------------|
@@ -537,6 +549,13 @@ commented out by default.
 | `single_run_test.jl` | `run_single_orderbook_strategy` / `run_multi_orderbook_strategy`, with technical analysis and support/resistance injection |
 | `test_orderbook_strategy.jl` | Assembling an `OrderBookManager` by hand: own monitoring loop, own cleanup |
 | `test_convert.jl` | Convert (flash-swap) strategies — no 5 USDT minimum notional |
+
+The first call in `test_convert.jl` sets `wyckoff_buy_watch = true`. When the best
+ask reaches a buy level, it starts a Wyckoff watch using closed Binance 1h and 1m
+candles. Each level triggers once per run. Notifications are on by default: when
+`[ntfy]` is enabled in the config, the trigger, market phase, and suggested next
+step are sent to ntfy. The watch never requests a buy quote or places a buy, even
+after a Spring signal. Configured sells remain live.
 
 ## Architecture
 

@@ -111,3 +111,17 @@ topic = "Binance"
 # Minimum log level auto-forwarded to ntfy (Debug/Info/Warn/Error).
 # Records tagged with `ntfy=true` are forwarded regardless of this threshold.
 min_level = "Warn"
+
+[mwrr]
+# Enable holding MWRR monitoring and threshold alerts in run_convert_strategy.
+enabled = true
+# Daily / monthly / annual MWRR alert thresholds (0.005 = 0.5%, 0.10 = 10%, 1.30 = 130%).
+th_day = 0.005
+th_month = 0.10
+th_year = 1.30
+# Minimum net return required before triggering MWRR alerts (0.03 = 3%).
+min_return = 0.03
+# Lookback days when syncing spot trades and convert history on startup.
+lookback_days = 365
+# Cooldown in seconds between repeated MWRR alert notifications.
+alert_cooldown = 300.0
