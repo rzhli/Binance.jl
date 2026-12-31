@@ -262,23 +262,23 @@ module WebSocketAPI
         end
     end
 
-    function start_connection_task!(client::WebSocketClient)
+    function start_connection_task!(client::WebSocketClient, open_websocket=WebSockets.open)
+        retry_limit = client.config.max_reconnect_attempts
+        retry_limit >= 0 || throw(ArgumentError("max_reconnect_attempts must be >= 0"))
         # Check connection rate limit (300 connections per 5 minutes per IP)
         check_and_wait(client.rate_limiter, "CONNECTIONS")
         
         client.should_reconnect = true
         client.reconnect_task = errormonitor(@async begin
-            for attempt in 1:(client.config.max_reconnect_attempts+1)
-                if !client.should_reconnect
-                    break
-                end
-
+            retries = 0
+            while client.should_reconnect
                 try
                     timeout = network_timeout(client)
                     # Each re-dial consumes one of the 300 connections allowed per
                     # 5 minutes per IP, so reserve a slot on every attempt rather
                     # than only for the first connect.
-                    attempt > 1 && check_and_wait(client.rate_limiter, "CONNECTIONS")
+                    retries > 0 && check_and_wait(client.rate_limiter, "CONNECTIONS")
+                    client.should_reconnect || break
                     # An empty proxy in config.toml means "use the standard proxy
                     # environment variables" (HTTP.jl's default), not "direct".
                     # `read_idle_timeout` bounds inbound inactivity after the
@@ -289,19 +289,22 @@ module WebSocketAPI
                            read_idle_timeout=WS_READ_IDLE_TIMEOUT) :
                         (; connect_timeout=timeout, request_timeout=timeout,
                            read_idle_timeout=WS_READ_IDLE_TIMEOUT, proxy=client.config.proxy)
-                    WebSockets.open(client.base_url; open_kwargs...) do ws
+                    open_websocket(client.base_url; open_kwargs...) do ws
+                        client.should_reconnect || return
+                        retries = 0
                         client.ws_connection = ws
+                        active() = client.should_reconnect && client.ws_connection === ws && !WebSockets.isclosed(ws)
                         @info "Successfully connected to WebSocket API."
                         
                         # Start heartbeat task using WebSocket ping frames
                         client.heartbeat_task = errormonitor(@async begin
                             @info "Starting heartbeat task with $(client.heartbeat_interval) second interval"
-                            while !isnothing(client.ws_connection) && !WebSockets.isclosed(client.ws_connection)
+                            while active()
                                 try
                                     sleep(client.heartbeat_interval)
-                                    if !isnothing(client.ws_connection) && !WebSockets.isclosed(client.ws_connection)
+                                    if active()
                                         # Send WebSocket ping frame (not API ping method)
-                                        WebSockets.ping(client.ws_connection)
+                                        WebSockets.ping(ws)
                                         @debug "WebSocket ping frame sent successfully"
                                     end
                                 catch e
@@ -320,15 +323,17 @@ module WebSocketAPI
                             retry_count = 0
                             synchronized = false
 
-                            while retry_count < max_retries && !synchronized
+                            while active() && retry_count < max_retries && !synchronized
                                 try
                                     server_time_response = time(client)
+                                    active() || return
                                     server_time = server_time_response.serverTime
                                     local_time = Int(round(datetime2unix(now(Dates.UTC)) * 1000))
                                     client.time_offset = server_time - local_time
                                     @info "Time synchronized with server. Offset: $(client.time_offset)ms"
                                     synchronized = true
                                 catch e
+                                    active() || return
                                     retry_count += 1
                                     if retry_count < max_retries
                                         @warn "Failed to synchronize time (attempt $retry_count/$max_retries): $e. Retrying in 2 seconds..."
@@ -339,9 +344,10 @@ module WebSocketAPI
                                 end
                             end
 
-                            if client.is_authenticated
+                            if active() && client.is_authenticated
                                 try
                                     session_logon(client)
+                                    active() || return
                                     @info "Session re-authenticated successfully after reconnect."
 
                                     # Automatically re-subscribe to user data stream if callbacks are registered
@@ -356,6 +362,7 @@ module WebSocketAPI
                                         end
                                     end
                                 catch e
+                                    active() || return
                                     @warn "Failed to re-authenticate session after reconnect: $e"
                                     client.is_authenticated = false
                                 end
@@ -459,12 +466,13 @@ module WebSocketAPI
                     # NOTE: `is_authenticated` is intentionally left untouched here
                     # — the setup task uses it after a reconnect to decide whether
                     # to replay `session.logon` and re-subscribe the user stream.
-                    if client.should_reconnect && attempt <= client.config.max_reconnect_attempts
+                    if client.should_reconnect && retries < retry_limit
                         # Jittered exponential backoff: a Binance-side outage
                         # otherwise makes every client re-dial in lockstep and
                         # burn the 300-connections-per-5-minutes budget.
-                        delay = backoff_delay(client.config.reconnect_delay, attempt)
-                        @info "Attempting to reconnect in $(round(delay, digits=2)) seconds... (Attempt $attempt of $(client.config.max_reconnect_attempts))"
+                        retries += 1
+                        delay = backoff_delay(client.config.reconnect_delay, retries)
+                        @info "Attempting to reconnect in $(round(delay, digits=2)) seconds... (Attempt $retries of $retry_limit)"
                         sleep(delay)
                     elseif client.should_reconnect
                         @error "Maximum reconnect attempts reached. Giving up."

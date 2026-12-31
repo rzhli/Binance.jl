@@ -24,6 +24,46 @@ Binance.jl provides complete access to Binance's trading infrastructure:
 
 ## Recent Updates
 
+### v0.20.2 - Spot TLS compatibility and WebSocket reconnects (2026-12-31)
+
+The WebSocket API now resets its retry budget and backoff after each successful
+handshake. Heartbeats and setup retries stay tied to their original connection.
+This release includes BinanceFIX 0.7.2, which requires TLS 1.2 or newer.
+
+#### Spot TLS rollout (2027-01-12)
+
+[Binance's 2026-12-28 notice](https://developers.binance.com/zh-CN/docs/products/spot/CHANGELOG#2026-12-28)
+schedules the change for **2027-01-12 around 07:00 UTC (15:00 China time)**.
+[Spot Testnet](https://developers.binance.com/zh-CN/docs/products/spot/testnet/CHANGELOG#2026-12-22)
+already uses the new policy. It applies to REST, the WebSocket
+API, JSON and SBE market data streams, and FIX Order Entry, Drop Copy and
+Market Data. TLS 1.0, TLS 1.1 and unlisted TLS 1.2 suites are retired.
+
+| Server protocol | Accepted cipher suites |
+|---|---|
+| TLS 1.2 | `ECDHE-ECDSA-AES128-GCM-SHA256`, `ECDHE-RSA-AES128-GCM-SHA256`, `ECDHE-ECDSA-AES256-GCM-SHA384`, `ECDHE-RSA-AES256-GCM-SHA384` |
+| TLS 1.3 | `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` |
+
+Supported key exchange groups: `X25519MLKEM768`, `SecP256r1MLKEM768`,
+`SecP384r1MLKEM1024`, `x25519`, `secp256r1`, `secp384r1`, `secp521r1`.
+Only one compatible combination is needed; hybrid groups are optional.
+HTTP.jl 2.x (REST and all WebSockets) already negotiates compatible defaults.
+[BinanceFIX](BinanceFIX/README.md#connecting) sets a TLS 1.2 minimum without
+lowering a stricter OpenSSL policy. No `config.toml` change is required.
+Check any TLS-terminating proxies or custom cipher policies against Testnet
+before the switch; upgrade incompatible clients rather than disabling verification.
+
+Connections may drop during the rollout:
+- **REST:** transient GET failures are retried. If a trading request loses its
+  response, check order status before resubmitting; writes are not replayed.
+- **WebSocket API:** each successful handshake resets `max_reconnect_attempts`.
+  Each dial still counts against the connection limit. After retry exhaustion,
+  call `connect!` again and verify session and user stream status.
+- **JSON and SBE streams:** the clients reconnect and restore subscriptions.
+  For incremental depth, resync from a snapshot if update IDs show a gap.
+- **FIX:** the application must reconnect, log on and restore subscriptions;
+  see [FIX recovery](BinanceFIX/README.md#connecting).
+
 ### v0.20.1 - Per-lot LIFO MWRR and holding summary polish (2026-12-14)
 
 Extended `Binance.Holding` to calculate per-lot and cumulative-tranche MWRR in

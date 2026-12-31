@@ -883,10 +883,23 @@ function Base.close(conn::FIXConnection)
     return nothing
 end
 
+function minimum_tls_version(context::OpenSSL.SSLContext)
+    return ccall((:SSL_CTX_ctrl, OpenSSL.libssl), Clong,
+        (OpenSSL.SSLContext, OpenSSL.SSLControlCommand, Clong, Ptr{Cvoid}),
+        context, OpenSSL.SSL_CTRL_GET_MIN_PROTO_VERSION, 0, C_NULL)
+end
+
+function require_spot_tls!(context::OpenSSL.SSLContext)
+    if minimum_tls_version(context) < Int(OpenSSL.TLS1_2_VERSION)
+        OpenSSL.ssl_set_min_protocol_version(context, OpenSSL.TLS1_2_VERSION)
+    end
+    return context
+end
+
 """
     open_connection(host, port; timeout=15) -> FIXConnection
 
-Connect to a Binance FIX endpoint over TLS. SNI is set to `host` (Binance
+Connect to a Binance FIX endpoint over TLS 1.2 or newer. SNI is set to `host` (Binance
 requires it) and the certificate chain and hostname are verified.
 """
 function open_connection(host::AbstractString, port::Integer; timeout::Real=15)
@@ -895,7 +908,8 @@ function open_connection(host::AbstractString, port::Integer; timeout::Real=15)
         run_with_timeout(timeout, "TCP connect to $host:$port") do
             Sockets.connect(tcp, host, port)
         end
-        stream = OpenSSL.SSLStream(OpenSSL.SSLContext(OpenSSL.TLSClientMethod()), tcp)
+        context = require_spot_tls!(OpenSSL.SSLContext(OpenSSL.TLSClientMethod()))
+        stream = OpenSSL.SSLStream(context, tcp)
         OpenSSL.hostname!(stream, String(host))
         run_with_timeout(timeout, "TLS handshake with $host:$port") do
             Sockets.connect(stream; require_ssl_verification=true)

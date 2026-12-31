@@ -12,6 +12,12 @@ BinanceFIX.jl provides complete FIX protocol support for Binance Spot trading:
 
 ## Recent Updates
 
+### v0.7.2 - Spot TLS compatibility (2026-12-31)
+
+Released with Binance.jl 0.20.2. FIX text and SBE sessions now require at least
+TLS 1.2 and preserve stricter OpenSSL settings. See [Connecting](#connecting)
+for endpoint checks and recovery steps during the 2027-01-12 rollout.
+
 ### v0.7.1 - FIX SBE incremental depth rollout (2026-11-30)
 
 Documents the [FIX SBE incremental depth](#fix-sbe-incremental-depth) switch
@@ -645,9 +651,24 @@ BinanceFIX/
 
 ## Connecting
 
-Binance FIX requires TLS with SNI. BinanceFIX does the handshake itself and
-verifies the certificate. The `[fix]` section defaults to the hosts and ports
-below, so it only needs to be written out to change them:
+BinanceFIX connects directly with SNI and verifies the certificate chain and
+hostname. Text and SBE sessions share the same OpenSSL transport, which
+requires at least TLS 1.2 and permits TLS 1.3. The [Spot TLS rollout](../README.md#spot-tls-rollout-2027-01-12)
+affects all three services around **2027-01-12 07:00 UTC**. Testnet already
+uses the new cipher suites and groups.
+
+FIX opens TCP sockets through the system route, not the HTTP/WebSocket
+`[connection].proxy`. Confirm the deployment's network egress is permitted
+for Binance before testing; it can differ between transports.
+
+The session monitors report dropped connections via `on_disconnect`; they do
+not reconnect automatically. Have the callback notify a supervisor. Outside
+the monitor task, use `reconnect(session)` for text or `reconnect_sbe(session)`
+for SBE to reconnect and log on. After success, restore market data
+subscriptions and reconcile any unconfirmed orders before sending new ones.
+
+The `[fix]` section defaults to the hosts and ports below, so it only needs
+to be written out to change them:
 
 ```toml
 [fix]
@@ -663,10 +684,14 @@ order_entry_sbe_full_port = 9002     # SBE both ways
 `config_example.toml` has the full section, including `[fix_testnet]`
 (`fix-*.testnet.binance.vision`, same ports).
 
-To check reachability from your network:
+Check the [Testnet endpoint](https://developers.binance.com/en/docs/products/spot/testnet/fix-api)
+you use without sending a FIX Logon. A successful text handshake on `9000`
+does not establish reachability of the full SBE service on `9002`:
 
 ```bash
-openssl s_client -connect fix-oe.binance.com:9000 -servername fix-oe.binance.com -verify_return_error -brief </dev/null
+host=fix-oe.testnet.binance.vision
+port=9000
+openssl s_client -connect "$host:$port" -servername "$host" -verify_hostname "$host" -verify_return_error -brief </dev/null
 ```
 
 ### Endpoints

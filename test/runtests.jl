@@ -3,6 +3,7 @@ using Binance
 using Base64
 using Dates
 using HTTP
+using Logging
 using StructUtils
 using URIs
 import JSON
@@ -839,6 +840,41 @@ end
 
         client = Binance.WebSocketAPI.WebSocketClient(config_path)
         @test Binance.WebSocketAPI.network_timeout(client) == 1
+    end
+
+    @testset "WebSocket API reconnect budget resets after a Spot handshake" begin
+        mktempdir() do dir
+            for (retries, connected, expected) in ((1, (2, 3), 4), (2, (), 3), (0, (1,), 1))
+                config_path = joinpath(dir, "config.toml")
+                write(config_path, """
+                [api]
+                api_key = "offline-ws"
+                signature_method = "NONE"
+                [connection]
+                max_reconnect_attempts = $retries
+                reconnect_delay = 0
+                """)
+                client = Binance.WebSocketClient(config_path)
+                client.rate_limiter = Binance.BinanceRateLimit(client.config)
+                attempts = Ref(0)
+                opener = function (on_open, uri; kwargs...)
+                    attempts[] += 1
+                    attempts[] in connected || throw(EOFError())
+                    stream = Base.BufferStream()
+                    socket = HTTP.WebSockets.WebSocket(stream, () -> close(stream))
+                    socket.readclosed = true
+                    close(socket)
+                    on_open(socket)
+                end
+                with_logger(NullLogger()) do
+                    wait(Binance.WebSocketAPI.start_connection_task!(client, opener))
+                end
+                @test attempts[] == expected
+                @test Binance.used_capacity(client.rate_limiter, "CONNECTIONS")[1] == expected
+                @test client.ws_connection === nothing
+                @test !client.should_reconnect
+            end
+        end
     end
 
     @testset "BlockTrade construction and parsing" begin

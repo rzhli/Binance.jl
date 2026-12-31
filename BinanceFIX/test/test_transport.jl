@@ -4,10 +4,20 @@
 using Test
 using Sockets
 using BinanceFIX
-using BinanceFIX.FIXAPI: FIXConnection, take_bytes!
+using BinanceFIX.FIXAPI: FIXConnection, take_bytes!, minimum_tls_version, require_spot_tls!
 using BinanceFIX.FIXSBEEncoder
+import OpenSSL
 
 @testset "FIX connection" begin
+
+    @testset "Spot TLS floor preserves stricter client policy" begin
+        context = OpenSSL.SSLContext(OpenSSL.TLSClientMethod())
+        minimum_before = minimum_tls_version(context)
+        @test require_spot_tls!(context) === context
+        @test minimum_tls_version(context) == max(minimum_before, Int(OpenSSL.TLS1_2_VERSION))
+        OpenSSL.ssl_set_min_protocol_version(context, OpenSSL.TLS1_3_VERSION)
+        @test minimum_tls_version(require_spot_tls!(context)) == Int(OpenSSL.TLS1_3_VERSION)
+    end
 
     @testset "received bytes are buffered without an explicit read" begin
         port, server = listenany(Sockets.localhost, 22000)

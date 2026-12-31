@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.2] - 2026-12-31
+
+Includes BinanceFIX 0.7.2.
+
+### Changed
+- **Spot TLS policy** — [Binance's 2026-12-28 notice](https://developers.binance.com/zh-CN/docs/products/spot/CHANGELOG#2026-12-28)
+  takes effect around 2027-01-12 07:00 UTC on mainnet and is already live on
+  Spot Testnet. BinanceFIX enforces a TLS 1.2 floor for text and SBE without
+  overriding a stricter minimum. REST and WebSocket clients keep HTTP.jl's
+  compatible defaults. See [supported suites, groups and recovery steps](README.md#spot-tls-rollout-2027-01-12).
+
+### Fixed
+- **WebSocket API reconnects** — a successful handshake resets the retry
+  budget and backoff, so earlier disconnects do not exhaust retries for a
+  later outage. Heartbeats and setup retries stay with their original socket.
+
 ## [0.20.1] - 2026-12-14
 
 ### Added
