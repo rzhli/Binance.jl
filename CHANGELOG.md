@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Holding MWRR** — long drawdowns no longer overflow the discount calculation,
+  and the solver advances toward lower rates when the first probe misses the
+  root. This fixes `NaN` returns for whole holdings and cumulative tranches.
+
 ## [0.20.2] - 2026-12-31
 
 Includes BinanceFIX 0.7.2.

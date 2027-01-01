@@ -553,19 +553,24 @@ function cashflows(
     return flows
 end
 
-@inline function _npv_days(r::Float64, agg::Vector{Tuple{Float64,Float64}})::Float64
-    denom = 1.0 + r
-    denom <= 0.0 && return NaN
-    s = 0.0
-    @inbounds for i in eachindex(agg)
-        c, d = agg[i]
-        s += c / denom^d
+@inline function _relative_npv_days(rate::Float64, agg::Vector{Tuple{Float64,Float64}})::Float64
+    isfinite(rate) && rate > -1.0 || return NaN
+    log_factor = log1p(rate)
+    reference_day = rate < 0.0 ? last(agg)[2] : first(agg)[2]
+    balance = 0.0
+    magnitude = 0.0
+    for (amount, day) in agg
+        value = amount * exp((reference_day - day) * log_factor)
+        balance += value
+        magnitude += abs(value)
     end
-    return s
+    return balance / magnitude
 end
 
 """
 参考 Monitor 的 `_solve_daily_xirr`：按精确天数求解日复利 XIRR（单笔二元流走解析解，多笔走区间套 `Brent` + `Order1` 兜底）。
+负利率时将现金流折算到期末，非负利率时折算到期初，避免长期折现溢出。
+净值除以折算后现金流的绝对值之和，使求根容差不受金额单位影响。
 """
 function _solve_daily_xirr(
     flows::Vector{Tuple{Float64,DateTime}};
@@ -620,13 +625,11 @@ function _solve_daily_xirr(
     avg_days = max(weighted_span / total_outflow, 1e-3)
     r0 = clamp((total_inflow / total_outflow)^(1.0 / avg_days) - 1.0, -0.95, 5.0)
 
-    f = let a = agg
-        r -> _npv_days(r, a)
-    end
-
-    f0 = f(r0)
+    residual(rate) = _relative_npv_days(rate, agg)
+    residual_tol = 1e-13
+    f0 = residual(r0)
     isfinite(f0) || return NaN
-    abs(f0) <= 1e-10 && return r0
+    abs(f0) <= residual_tol && return r0
 
     lo = r0
     hi = r0
@@ -635,7 +638,7 @@ function _solve_daily_xirr(
         step = max(0.01, abs(r0) + 0.01)
         for _ in 1:40
             cand = hi + step
-            fc = f(cand)
+            fc = residual(cand)
             if isfinite(fc) && fc <= 0.0
                 hi = cand
                 bracketed = true
@@ -647,9 +650,9 @@ function _solve_daily_xirr(
         end
     else
         for _ in 1:60
-            cand = -1.0 + (1.0 + lo) * 0.5
+            cand = -1.0 + (1.0 + hi) * 0.5
             cand <= -1.0 + 1e-12 && break
-            fc = f(cand)
+            fc = residual(cand)
             if isfinite(fc) && fc >= 0.0
                 lo = cand
                 bracketed = true
@@ -661,13 +664,13 @@ function _solve_daily_xirr(
 
     r = if bracketed
         try
-            Float64(find_zero(f, (lo, hi), Brent(); atol = 1e-9, rtol = 1e-9))
+            Float64(find_zero(residual, (lo, hi), Brent(); atol = residual_tol))
         catch
             NaN
         end
     else
         try
-            Float64(find_zero(f, r0, Order1(); atol = 1e-6))
+            Float64(find_zero(residual, r0, Order1(); atol = residual_tol))
         catch
             NaN
         end

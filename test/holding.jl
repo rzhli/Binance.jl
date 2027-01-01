@@ -43,6 +43,28 @@ using Binance
         @test isapprox(r_month, 2.0^(30.0 / 365.0) - 1.0; atol = 1e-5)
     end
 
+    @testset "MWRR across long drawdowns and successive negative-rate probes" begin
+        start_time = DateTime(2022, 1, 1)
+        for (days, remaining_days, daily_factor, price) in (
+            (1460, 730, 0.995, 100.0),
+            (1460, 730, 0.995, 1e-9),
+            (40, 1, 0.1, 100.0),
+        )
+            holding = AssetHolding("BTCUSDT")
+            valuation = start_time + Day(days)
+            buy!(holding, price, 1.0; timestamp = start_time)
+            buy!(holding, price, 1.0; timestamp = valuation - Day(remaining_days))
+            current_price = price * (daily_factor^days + daily_factor^remaining_days) / 2
+
+            daily = mwrr(holding, current_price, :day; valuation_time = valuation)
+            annual = mwrr(holding, current_price, :year; valuation_time = valuation)
+            tranches = lot_mwrr(holding, current_price; valuation_time = valuation).tranches
+            @test isapprox(daily, daily_factor - 1; atol = 1e-11)
+            @test isapprox(annual, daily_factor^365 - 1; atol = 1e-9)
+            @test isapprox(last(tranches).r_day, daily_factor - 1; atol = 1e-11)
+        end
+    end
+
     @testset "check_mwrr thresholds & gating" begin
         h = AssetHolding("BTCUSDT")
         t0 = DateTime(2026, 1, 1, 0, 0, 0)
